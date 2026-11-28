@@ -1,7 +1,17 @@
+"""Online MC-PILCO loop: collect data -> persist to Vault -> retrain world model & policy."""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import equinox as eqx
+import imageio.v2 as imageio
 import jax
+import jax.numpy as jnp
+import numpy as np
 from dm_control import suite
 from flashbax.vault import Vault
+from numpy.typing import NDArray
 
 from jax_mc_pilco.model_learning.flow_model import LatentFlowWorldModel
 from jax_mc_pilco.policy_learning.action_flows import ActionFlow, Critic
@@ -13,6 +23,114 @@ from jax_mc_pilco.training.learning import (
 )
 
 
+@eqx.filter_jit
+def _policy_step(
+    world_model: LatentFlowWorldModel,
+    action_flow: ActionFlow,
+    obs_uint8_chw: jax.Array,
+    prev_hidden: jax.Array,
+    key: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Encode uint8 CHW observation, sample latent z_t and action a_t, and update GRU hidden state."""
+    post_key, act_key = jax.random.split(key)
+    obs_norm = obs_uint8_chw.astype(jnp.float32) / 255.0 - 0.5
+
+    embed_t = world_model.encoder(obs_norm)
+    z_t, _ = world_model.posterior_sample_and_log_prob(post_key, embed_t, prev_hidden)
+    action_t, _ = action_flow.sample_and_log_prob(act_key, z_t, prev_hidden)
+    next_hidden = world_model.step_hidden(z_t, action_t, prev_hidden)
+    return action_t, next_hidden
+
+
+def make_recurrent_policy_fn(
+    world_model: LatentFlowWorldModel,
+    action_flow: ActionFlow,
+    traj_length: int,
+) -> Callable[[jax.Array, NDArray[Any]], NDArray[Any]]:
+    """Build a stateful `(key, obs) -> action` callback compatible with `collect_data`."""
+    hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+    step_in_traj = 0
+
+    def policy_fn(key: jax.Array, obs: NDArray[Any]) -> NDArray[Any]:
+        nonlocal hidden, step_in_traj
+        # Reset recurrent belief state at the start of every trajectory in `collect_data`
+        if step_in_traj % traj_length == 0:
+            hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+
+        action_jax, hidden = _policy_step(
+            world_model=world_model,
+            action_flow=action_flow,
+            obs_uint8_chw=jnp.asarray(obs),
+            prev_hidden=hidden,
+            key=key,
+        )
+        step_in_traj += 1
+        return np.asarray(action_jax, dtype=np.float32)
+
+    return policy_fn
+
+
+def evaluate_and_record(
+    env: Any,
+    world_model: LatentFlowWorldModel,
+    action_flow: ActionFlow,
+    key: jax.Array,
+    num_episodes: int = 3,
+    max_steps: int = 500,
+    action_repeat: int = 2,
+    policy_img_size: int = 64,
+    video_img_size: int = 256,
+    camera_id: int = 0,
+    fps: int = 30,
+    output_dir: str | Path = "videos/acrobot_online",
+    tag: str = "iter0",
+) -> float:
+    """Evaluate closed-loop policy in dm_control and save rollout videos to MP4."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    action_spec = env.action_spec()
+    act_low = np.asarray(action_spec.minimum, dtype=np.float32)
+    act_high = np.asarray(action_spec.maximum, dtype=np.float32)
+    returns: list[float] = []
+
+    for ep in range(num_episodes):
+        ts = env.reset()
+        hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+        ep_return = 0.0
+        frames: list[NDArray[np.uint8]] = []
+
+        for _ in range(max_steps):
+            policy_frame = env.physics.render(height=policy_img_size, width=policy_img_size, camera_id=camera_id)
+            video_frame = env.physics.render(height=video_img_size, width=video_img_size, camera_id=camera_id)
+            frames.append(video_frame)
+
+            obs_chw = jnp.asarray(np.transpose(policy_frame, (2, 0, 1)))
+            key, step_key = jax.random.split(key)
+            action_jax, hidden = _policy_step(world_model, action_flow, obs_chw, hidden, step_key)
+            action = np.clip(np.asarray(action_jax, dtype=np.float32), act_low, act_high)
+
+            done = False
+            for _ in range(action_repeat):
+                ts = env.step(action)
+                ep_return += float(ts.reward or 0.0)
+                if ts.last():
+                    done = True
+                    break
+
+            if done:
+                frames.append(env.physics.render(height=video_img_size, width=video_img_size, camera_id=camera_id))
+                break
+
+        returns.append(ep_return)
+        video_file = out_path / f"{tag}_ep{ep:02d}_ret{ep_return:.1f}.mp4"
+        imageio.mimsave(video_file, frames, fps=fps, macro_block_size=1)
+
+    mean_return = float(np.mean(returns))
+    print(f"[{tag}] Eval Return over {num_episodes} eps: {mean_return:.2f} +/- {float(np.std(returns)):.2f}")
+    return mean_return
+
+
 def main() -> None:
     env = suite.load(domain_name="acrobot", task_name="swingup")
     key = jax.random.key(seed=4)
@@ -20,142 +138,219 @@ def main() -> None:
     vault_name = "acrobot_pixels"
     vault_uid = "v1"
     rel_dir = "vaults"
+    vault_dir = Path(rel_dir) / vault_name / vault_uid
 
     sample_batch_size = 16
     val_batch_size = 16
     sample_seq_len = 26  # NUM_BURN_IN_STEPS (10) + 1 + horizon (15)
+    traj_length = 200
+    action_repeat = 2
+    img_size = 64
 
-    # 1. Create a new Flashbax buffer and collect 32 trajectories of length 200 (pixels)
-    key, subkey = jax.random.split(key)
-    buffer, buffer_state = collect_data(
-        env,
-        num_trajectories=32,
-        traj_length=200,
-        key=subkey,
-        use_pixels=True,
-        img_size=64,
-        action_repeat=2,
-        sample_batch_size=sample_batch_size,
-        sample_seq_len=sample_seq_len,
-    )
+    # Online MC-PILCO settings
+    num_online_iterations = 5
 
-    # 2. Append 32 more trajectories to the existing buffer
-    key, subkey = jax.random.split(key)
-    buffer, buffer_state = collect_data(
-        env,
-        num_trajectories=32,
-        traj_length=200,
-        key=subkey,
-        replay_buffer=(buffer, buffer_state),
-        use_pixels=True,
-        img_size=64,
-        action_repeat=2,
-    )
+    max_buffer_time_axis = 4000  # Holds up to 20 trajectories per batch row (64 * 4000 = 256k steps)
 
-    # 3. Persist the buffer to disk using Vault
-    vault = Vault(
-        vault_name=vault_name,
-        experience_structure=buffer_state.experience,
-        rel_dir=rel_dir,
-        vault_uid=vault_uid,
-    )
-    vault.write(buffer_state)
+    # 1. Initialize or load existing Vault buffer
+    if vault_dir.exists():
+        print(f"Loading existing vault at {vault_dir}")
+        buffer, buffer_state = load_buffer_from_vault(
+            vault_name=vault_name,
+            vault_uid=vault_uid,
+            batch_size=sample_batch_size,
+            sample_seq_len=sample_seq_len,
+            rel_dir=rel_dir,
+            percentiles=(0, 100),
+        )
+    else:
+        print("Collecting initial random exploration trajectories...")
+        key, subkey1, subkey2 = jax.random.split(key, 3)
+        buffer, buffer_state = collect_data(
+            env,
+            num_trajectories=32,
+            traj_length=traj_length,
+            key=subkey1,
+            use_pixels=True,
+            img_size=img_size,
+            action_repeat=action_repeat,
+            sample_batch_size=sample_batch_size,
+            sample_seq_len=sample_seq_len,
+            max_buffer_time_axis=max_buffer_time_axis,
+        )
+        buffer, buffer_state = collect_data(
+            env,
+            num_trajectories=32,
+            traj_length=traj_length,
+            key=subkey2,
+            replay_buffer=(buffer, buffer_state),
+            use_pixels=True,
+            img_size=img_size,
+            action_repeat=action_repeat,
+        )
+        vault = Vault(
+            vault_name=vault_name,
+            experience_structure=buffer_state.experience,
+            rel_dir=rel_dir,
+            vault_uid=vault_uid,
+        )
+        vault.write(buffer_state)
 
-    # 4. Load non-overlapping train (0-90%) and validation (90-100%) buffers
-    train_buffer, train_buffer_state = load_buffer_from_vault(
-        vault_name=vault_name,
-        vault_uid=vault_uid,
-        batch_size=sample_batch_size,
-        sample_seq_len=sample_seq_len,
-        rel_dir=rel_dir,
-        percentiles=(0, 90),
-    )
-    val_buffer, val_buffer_state = load_buffer_from_vault(
-        vault_name=vault_name,
-        vault_uid=vault_uid,
-        batch_size=val_batch_size,
-        sample_seq_len=sample_seq_len,
-        rel_dir=rel_dir,
-        percentiles=(90, 100),
-    )
-
-    # 5. Initialize models in latent space (latent_dim=32) rather than raw pixel space
+    online_trajectories_per_iter = int(buffer_state.experience["obs"].shape[0])
+    # 2. Initialize model templates
     key, wm_key, act_key, critic_key = jax.random.split(key, 4)
-
     action_dim = env.action_spec().shape[0]
     latent_dim = 32
     hidden_dim = 128
 
-    world_model_baseline = LatentFlowWorldModel(
+    world_model_template = LatentFlowWorldModel(
         key=wm_key,
         action_dim=action_dim,
         in_channels=3,
-        img_size=64,
+        img_size=img_size,
         latent_dim=latent_dim,
         hidden_dim=hidden_dim,
     )
-
-    # Note: Ensure ActionFlow's action_low/high match dm_control's [-1.0, 1.0] bounds
-    action_flow_baseline = ActionFlow(
+    action_flow_template = ActionFlow(
         key=act_key,
         state_dim=latent_dim,
         action_dim=action_dim,
         hidden_dim=hidden_dim,
     )
-
-    critic = Critic(
+    critic_template = Critic(
         state_dim=latent_dim,
         rnn_hidden_dim=hidden_dim,
         mlp_hidden_dim=256,
         key=critic_key,
     )
 
-    train_wm_model = False
-    train_act_model = False
+    # Load existing checkpoints from your completed offline run
+    dynamics = eqx.tree_deserialise_leaves("world_model.eqx", world_model_template)
+    policy = eqx.tree_deserialise_leaves("imagination_policy.eqx", action_flow_template)
+    critic = eqx.tree_deserialise_leaves("imagination_critic.eqx", critic_template)
 
-    # 6. Train the Latent Pixel World Model (Encoder + Posterior + Flow Prior + Decoder + Reward)
-    if train_wm_model:
-        print("Training World Model\n")
-        key, subkey = jax.random.split(key)
-        dynamics, _ = world_training_loop(
-            subkey,
-            (train_buffer, train_buffer_state),
-            (val_buffer, val_buffer_state),
-            world_model_baseline,
+    # Evaluate initial policy before online collection
+    key, eval_key = jax.random.split(key)
+    evaluate_and_record(
+        env=env,
+        world_model=dynamics,
+        action_flow=policy,
+        key=eval_key,
+        num_episodes=3,
+        max_steps=500,
+        action_repeat=action_repeat,
+        tag="iter00_initial",
+    )
+
+    # 3. Online MC-PILCO Loop: Collect On-Policy Data -> Write Vault -> Retrain WM & Imagination Policy
+    for iteration in range(1, num_online_iterations + 1):
+        print(f"\n{'=' * 60}\nOnline MC-PILCO Iteration {iteration}/{num_online_iterations}\n{'=' * 60}")
+
+        # 3a. Collect new trajectories using current learned policy
+        key, collect_key = jax.random.split(key)
+        recurrent_policy = make_recurrent_policy_fn(
+            world_model=dynamics,
+            action_flow=policy,
+            traj_length=traj_length,
         )
-        eqx.tree_serialise_leaves("world_model.eqx", dynamics)
-    else:
-        print("World Model Trained.  Loading weights.\n")
-        dynamics = eqx.tree_deserialise_leaves("world_model.eqx", world_model_baseline)
+        buffer, buffer_state = collect_data(
+            env,
+            num_trajectories=online_trajectories_per_iter,
+            traj_length=traj_length,
+            key=collect_key,
+            replay_buffer=(buffer, buffer_state),
+            policy_fn=recurrent_policy,
+            use_pixels=True,
+            img_size=img_size,
+            action_repeat=action_repeat,
+        )
 
-    # 7. Train the Behavior Policy in latent space
-    if train_act_model:
-        print("Training Actor Model\n")
-        key, subkey = jax.random.split(key)
-        policy, _ = policy_training_loop(
-            subkey,
+        # 3b. Persist expanded buffer to Vault
+        vault = Vault(
+            vault_name=vault_name,
+            experience_structure=buffer_state.experience,
+            rel_dir=rel_dir,
+            vault_uid=vault_uid,
+        )
+        vault.write(buffer_state)
+
+        # 3c. Reload updated 90/10 train/val splits from Vault
+        train_buffer, train_buffer_state = load_buffer_from_vault(
+            vault_name=vault_name,
+            vault_uid=vault_uid,
+            batch_size=sample_batch_size,
+            sample_seq_len=sample_seq_len,
+            rel_dir=rel_dir,
+            percentiles=(0, 90),
+        )
+        val_buffer, val_buffer_state = load_buffer_from_vault(
+            vault_name=vault_name,
+            vault_uid=vault_uid,
+            batch_size=val_batch_size,
+            sample_seq_len=sample_seq_len,
+            rel_dir=rel_dir,
+            percentiles=(90, 100),
+        )
+
+        # 3d. Fine-tune World Model on expanded dataset (shorter max_epochs / lower lr for warm-start)
+        print(f"[Iter {iteration}] Retraining World Model...")
+        key, wm_train_key = jax.random.split(key)
+        dynamics, _ = world_training_loop(
+            wm_train_key,
             (train_buffer, train_buffer_state),
             (val_buffer, val_buffer_state),
             dynamics,
-            action_flow_baseline,
+            max_epochs=150,
+            learning_rate=1e-4,
+            max_patience=15,
+        )
+        eqx.tree_serialise_leaves("world_model.eqx", dynamics)
+        eqx.tree_serialise_leaves(f"world_model_iter{iteration:02d}.eqx", dynamics)
+        # 3e. Optional: briefly re-anchor behavior policy on updated data before imagination
+        print(f"[Iter {iteration}] Fine-tuning Behavior Policy...")
+        key, bc_train_key = jax.random.split(key)
+        policy, _ = policy_training_loop(
+            bc_train_key,
+            (train_buffer, train_buffer_state),
+            (val_buffer, val_buffer_state),
+            dynamics,
+            policy,
+            max_epochs=50,
+            learning_rate=1e-4,
+            max_patience=10,
         )
         eqx.tree_serialise_leaves("action_model.eqx", policy)
-    else:
-        print("Actor Model Trained.  Loading weights.\n")
-        policy = eqx.tree_deserialise_leaves("action_model.eqx", action_flow_baseline)
-    # 8. Jointly refine Actor and Critic via latent imagination rollouts
-    key, subkey = jax.random.split(key)
-    print("Training Imagination Model\n")
-    trained_actor, trained_critic, _ = imagination_training_loop(
-        subkey,
-        (train_buffer, train_buffer_state),
-        (val_buffer, val_buffer_state),
-        dynamics,
-        policy,
-        critic,
-    )
-    eqx.tree_serialise_leaves("imagination_policy.eqx", trained_actor)
-    eqx.tree_serialise_leaves("imagination_critic.eqx", trained_critic)
+        # 3f. Jointly optimize Actor & Critic via latent imagination under updated World Model
+        print(f"[Iter {iteration}] Training Imagination Actor-Critic...")
+        key, img_train_key = jax.random.split(key)
+        policy, critic, _ = imagination_training_loop(
+            img_train_key,
+            (train_buffer, train_buffer_state),
+            (val_buffer, val_buffer_state),
+            dynamics,
+            policy,
+            critic,
+            max_epochs=200,
+            actor_lr=5e-5,
+            critic_lr=1.5e-4,
+            critic_warmup_epochs=3,
+            max_patience=15,
+        )
+        eqx.tree_serialise_leaves("imagination_policy.eqx", policy)
+        eqx.tree_serialise_leaves("imagination_critic.eqx", critic)
+        eqx.tree_serialise_leaves(f"imagination_policy_iter{iteration:02d}.eqx", policy)
+        # 3g. Closed-loop evaluation + MP4 recording
+        key, eval_key = jax.random.split(key)
+        evaluate_and_record(
+            env=env,
+            world_model=dynamics,
+            action_flow=policy,
+            key=eval_key,
+            num_episodes=3,
+            max_steps=500,
+            action_repeat=action_repeat,
+            tag=f"iter{iteration:02d}",
+        )
 
 
 if __name__ == "__main__":

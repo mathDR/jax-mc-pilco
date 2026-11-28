@@ -1,7 +1,7 @@
 """Methods to train Flows and generate data."""
 
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import equinox as eqx
 import jax
@@ -19,98 +19,146 @@ from jax_mc_pilco.training.loss import (
     batched_actor_critic_imagination_loss,
     batched_wm_trajectory_loss,
 )
-from jax_mc_pilco.training.training_utils import (
-    count_fruitless,
-)
+from jax_mc_pilco.training.training_utils import count_fruitless
 
 NUM_BURN_IN_STEPS = 10
 
+ModelT = TypeVar("ModelT", bound=eqx.Module)
+BatchLossFn = Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""], dict[str, jax.Array]], jtp.Float[jtp.Array, ""]]
 
-def _build_world_step_fns(
+
+def _compute_epoch_steps(buffer: Any, buffer_state: Any) -> int:
+    """Compute default gradient steps per epoch from Flashbax buffer shapes."""
+    B, T = buffer_state.experience["obs"].shape[:2]
+
+    # Probe sample_batch_size and sample_sequence_length without executing computation
+    sample_shape = jax.eval_shape(buffer.sample, buffer_state, jax.random.key(0))
+    batch_size, seq_len = sample_shape.experience["obs"].shape[:2]
+
+    chunks_per_traj = max(1, int(T) // int(seq_len))
+    return max(1, (int(B) * chunks_per_traj) // int(batch_size))
+
+
+def _build_supervised_epoch_fns(
     train_buffer: Any,
     train_buffer_state: Any,
     val_buffer: Any,
     val_buffer_state: Any,
+    batch_loss_fn: BatchLossFn,
     optimizer: optax.GradientTransformation,
-    kl_scale: float,
-    free_nats: float,
+    steps_per_epoch: int,
+    val_steps_per_epoch: int,
 ) -> tuple[
     Callable[
-        [jtp.PyTree, LatentFlowWorldModel, jtp.Key[jtp.Array, ""], jtp.PyTree],
+        [jtp.PyTree, jtp.Key[jtp.Array, ""], optax.OptState],
         tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]],
     ],
-    Callable[
-        [jtp.PyTree, LatentFlowWorldModel, jtp.Key[jtp.Array, ""]],
-        jtp.Float[jtp.Array, ""],
-    ],
+    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], jtp.Float[jtp.Array, ""]],
 ]:
-    """Build jitted train and eval step functions for LatentFlowWorldModel."""
-
-    def loss_fn(
-        _params: jtp.PyTree,
-        _static: LatentFlowWorldModel,
-        _key: jtp.Key[jtp.Array, ""],
-        _obs: jtp.UInt8[jtp.Array, "num_episodes seq_len C H W"],
-        _actions: jtp.Float[jtp.Array, "num_episodes seq_len action_dim"],
-        _rewards: jtp.Float[jtp.Array, "num_episodes seq_len"],
-        _dones: jtp.Bool[jtp.Array, "num_episodes seq_len"],
-    ) -> jtp.Float[jtp.Array, ""]:
-        return batched_wm_trajectory_loss(
-            _params,
-            _static,
-            _key,
-            _obs,
-            _actions,
-            _rewards,
-            _dones,
-            kl_scale=kl_scale,
-            free_nats=free_nats,
-        )
+    """Build jitted train_epoch (scan) and eval_epoch (map) functions for single-optimizer models."""
 
     @eqx.filter_jit
     @eqx.debug.assert_max_traces(max_traces=1)
-    def world_train_step(
-        _params: jtp.PyTree,
-        _static: LatentFlowWorldModel,
-        _key: jtp.Key[jtp.Array, ""],
-        _opt_state: jtp.PyTree,
+    def train_epoch(
+        params: jtp.PyTree,
+        epoch_key: jtp.Key[jtp.Array, ""],
+        opt_state: optax.OptState,
     ) -> tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]]:
-        sample_key, loss_key = jax.random.split(_key)
-        exp = train_buffer.sample(train_buffer_state, sample_key).experience
+        def step_fn(
+            carry: tuple[jtp.PyTree, optax.OptState],
+            step_key: jtp.PRNGKeyArray,
+        ) -> tuple[tuple[jtp.PyTree, optax.OptState], jtp.Float[jtp.Array, ""]]:
+            cur_params, cur_opt_state = carry
+            sample_key, loss_key = jax.random.split(step_key)
+            exp = train_buffer.sample(train_buffer_state, sample_key).experience
 
-        loss_value, grads = eqx.filter_value_and_grad(loss_fn)(
-            _params,
-            _static,
-            loss_key,
-            exp["obs"],
-            exp["action"],
-            exp["reward"],
-            exp["done"],
-        )
-        updates, new_opt_state = optimizer.update(grads, _opt_state, params=_params)
-        return eqx.apply_updates(_params, updates), new_opt_state, loss_value
+            loss_value, grads = eqx.filter_value_and_grad(batch_loss_fn)(cur_params, loss_key, exp)
+            updates, new_opt_state = optimizer.update(grads, cur_opt_state, params=cur_params)
+            return (eqx.apply_updates(cur_params, updates), new_opt_state), loss_value
+
+        step_keys = jax.random.split(epoch_key, steps_per_epoch)
+        (new_params, new_opt_state), batch_losses = jax.lax.scan(step_fn, (params, opt_state), step_keys)
+        return new_params, new_opt_state, jnp.mean(batch_losses)
 
     @eqx.filter_jit
     @eqx.debug.assert_max_traces(max_traces=1)
-    def world_eval_step(
-        _params: jtp.PyTree,
-        _static: LatentFlowWorldModel,
-        _key: jtp.Key[jtp.Array, ""],
+    def eval_epoch(
+        params: jtp.PyTree,
+        epoch_key: jtp.Key[jtp.Array, ""],
     ) -> jtp.Float[jtp.Array, ""]:
-        sample_key, loss_key = jax.random.split(_key)
-        exp = val_buffer.sample(val_buffer_state, sample_key).experience
+        def eval_step_fn(step_key: jtp.PRNGKeyArray) -> jtp.Float[jtp.Array, ""]:
+            sample_key, loss_key = jax.random.split(step_key)
+            exp = val_buffer.sample(val_buffer_state, sample_key).experience
+            return batch_loss_fn(params, loss_key, exp)
 
-        return loss_fn(
-            _params,
-            _static,
-            loss_key,
-            exp["obs"],
-            exp["action"],
-            exp["reward"],
-            exp["done"],
-        )
+        val_keys = jax.random.split(epoch_key, val_steps_per_epoch)
+        return jnp.mean(jax.lax.map(eval_step_fn, val_keys))
 
-    return world_train_step, world_eval_step
+    return train_epoch, eval_epoch
+
+
+def _run_supervised_training(
+    key: jtp.Key[jtp.Array, ""],
+    train_data: tuple[Any, Any],
+    val_data: tuple[Any, Any],
+    model: ModelT,
+    make_loss_fn: Callable[[ModelT], BatchLossFn],
+    optimizer: optax.GradientTransformation | None = None,
+    steps_per_epoch: int | None = None,
+    val_steps_per_epoch: int | None = None,
+    max_epochs: int = 1000,
+    learning_rate: optax.ScalarOrSchedule = 3e-4,
+    max_patience: int = 25,
+    return_best: bool = True,
+    show_progress: bool = True,
+) -> tuple[ModelT, dict[str, list[float]]]:
+    """Generic fused training loop with early stopping for single-optimizer Equinox models."""
+    train_buffer, train_buffer_state = train_data
+    val_buffer, val_buffer_state = val_data
+
+    steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
+    val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
+    optimizer = optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(learning_rate))
+
+    params, static = eqx.partition(
+        model,
+        eqx.is_inexact_array,
+        is_leaf=lambda leaf: isinstance(leaf, paramax.NonTrainable),
+    )
+    best_params = params
+    opt_state = optimizer.init(params)
+
+    train_epoch, eval_epoch = _build_supervised_epoch_fns(
+        train_buffer=train_buffer,
+        train_buffer_state=train_buffer_state,
+        val_buffer=val_buffer,
+        val_buffer_state=val_buffer_state,
+        batch_loss_fn=make_loss_fn(static),
+        optimizer=optimizer,
+        steps_per_epoch=steps_per_epoch,
+        val_steps_per_epoch=val_steps_per_epoch,
+    )
+
+    losses: dict[str, list[float]] = {"train": [], "val": []}
+    loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
+
+    for _ in loop:
+        key, train_key, val_key = jax.random.split(key, 3)
+        params, opt_state, train_loss = train_epoch(params, train_key, opt_state)
+        val_loss = eval_epoch(params, val_key)
+
+        losses["train"].append(float(train_loss.item()))
+        losses["val"].append(float(val_loss.item()))
+
+        loop.set_postfix({k: f"{v[-1]:.4f}" for k, v in losses.items()})
+        if losses["val"][-1] == min(losses["val"]):
+            best_params = params
+        elif count_fruitless(losses["val"]) > max_patience:
+            loop.set_postfix_str(f"{loop.postfix} (Max patience reached)")
+            break
+
+    final_params = best_params if return_best else params
+    return eqx.combine(final_params, static), losses
 
 
 @jtp.jaxtyped(typechecker=beartype)
@@ -131,191 +179,95 @@ def world_training_loop(
     show_progress: bool = True,
 ) -> tuple[LatentFlowWorldModel, dict[str, list[float]]]:
     """Training loop for LatentFlowWorldModel using Flashbax trajectory buffers."""
-    train_buffer, train_buffer_state = train_data
-    val_buffer, val_buffer_state = val_data
 
-    steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
-    val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
-    optimizer = optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(learning_rate))
+    def make_wm_loss(static: LatentFlowWorldModel) -> BatchLossFn:
+        def loss_fn(
+            params: jtp.PyTree,
+            loss_key: jtp.Key[jtp.Array, ""],
+            exp: dict[str, jax.Array],
+        ) -> jtp.Float[jtp.Array, ""]:
+            return batched_wm_trajectory_loss(
+                params,
+                static,
+                loss_key,
+                exp["obs"],
+                exp["action"],
+                exp["reward"],
+                exp["done"],
+                kl_scale=kl_scale,
+                free_nats=free_nats,
+            )
 
-    params, static = eqx.partition(
-        world_model,
-        eqx.is_inexact_array,
-        is_leaf=lambda leaf: isinstance(leaf, paramax.NonTrainable),
-    )
-    best_params = params
-    opt_state = optimizer.init(params)
+        return loss_fn
 
-    world_train_step, world_eval_step = _build_world_step_fns(
-        train_buffer=train_buffer,
-        train_buffer_state=train_buffer_state,
-        val_buffer=val_buffer,
-        val_buffer_state=val_buffer_state,
+    return _run_supervised_training(
+        key=key,
+        train_data=train_data,
+        val_data=val_data,
+        model=world_model,
+        make_loss_fn=make_wm_loss,
         optimizer=optimizer,
-        kl_scale=kl_scale,
-        free_nats=free_nats,
+        steps_per_epoch=steps_per_epoch,
+        val_steps_per_epoch=val_steps_per_epoch,
+        max_epochs=max_epochs,
+        learning_rate=learning_rate,
+        max_patience=max_patience,
+        return_best=return_best,
+        show_progress=show_progress,
     )
-
-    losses: dict[str, list[float]] = {"train": [], "val": []}
-    loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
-
-    for _ in loop:
-        train_batch_losses = []
-        for _ in range(steps_per_epoch):
-            key, subkey = jax.random.split(key)
-            params, opt_state, loss_i = world_train_step(params, static, subkey, opt_state)
-            train_batch_losses.append(loss_i)
-        losses["train"].append(jnp.mean(jnp.array(train_batch_losses)).item())
-
-        val_batch_losses = []
-        for _ in range(val_steps_per_epoch):
-            key, subkey = jax.random.split(key)
-            val_batch_losses.append(world_eval_step(params, static, subkey))
-        losses["val"].append(jnp.mean(jnp.array(val_batch_losses)).item())
-
-        loop.set_postfix({k: f"{v[-1]:.4f}" for k, v in losses.items()})
-        if losses["val"][-1] == min(losses["val"]):
-            best_params = params
-        elif count_fruitless(losses["val"]) > max_patience:
-            loop.set_postfix_str(f"{loop.postfix} (Max patience reached)")
-            break
-
-    final_params = best_params if return_best else params
-    return eqx.combine(final_params, static), losses
-
-
-def _build_policy_step_fns(
-    train_buffer: Any,
-    train_buffer_state: Any,
-    val_buffer: Any,
-    val_buffer_state: Any,
-    act_static: ActionFlow,
-    optimizer: optax.GradientTransformation,
-) -> tuple[
-    Callable[
-        [jtp.PyTree, jtp.PyTree, LatentFlowWorldModel, jtp.Key[jtp.Array, ""]],
-        tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]],
-    ],
-    Callable[
-        [jtp.PyTree, LatentFlowWorldModel, jtp.Key[jtp.Array, ""]],
-        jtp.Float[jtp.Array, ""],
-    ],
-]:
-    """Build jitted train and eval step functions for ActionFlow behavior cloning."""
-
-    @eqx.filter_jit
-    @eqx.debug.assert_max_traces(max_traces=1)
-    def act_train_step(
-        _params: jtp.PyTree,
-        _opt_state: jtp.PyTree,
-        _wm: LatentFlowWorldModel,
-        _key: jtp.Key[jtp.Array, ""],
-    ) -> tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]]:
-        sample_key, loss_key = jax.random.split(_key)
-        exp = train_buffer.sample(train_buffer_state, sample_key).experience
-
-        loss_value, grads = eqx.filter_value_and_grad(batched_act_trajectory_loss)(
-            _params,
-            act_static,
-            _wm,
-            loss_key,
-            exp["obs"],
-            exp["action"],
-            exp["done"],
-        )
-        updates, new_opt_state = optimizer.update(grads, _opt_state, params=_params)
-        return eqx.apply_updates(_params, updates), new_opt_state, loss_value
-
-    @eqx.filter_jit
-    @eqx.debug.assert_max_traces(max_traces=1)
-    def act_eval_step(
-        _params: jtp.PyTree,
-        _wm: LatentFlowWorldModel,
-        _key: jtp.Key[jtp.Array, ""],
-    ) -> jtp.Float[jtp.Array, ""]:
-        sample_key, loss_key = jax.random.split(_key)
-        exp = val_buffer.sample(val_buffer_state, sample_key).experience
-
-        return batched_act_trajectory_loss(
-            _params,
-            act_static,
-            _wm,
-            loss_key,
-            exp["obs"],
-            exp["action"],
-            exp["done"],
-        )
-
-    return act_train_step, act_eval_step
 
 
 @jtp.jaxtyped(typechecker=beartype)
 def policy_training_loop(
     key: jtp.Key[jtp.Array, ""],
-    train_data: tuple[Any, Any],  # (train_buffer, train_buffer_state)
-    val_data: tuple[Any, Any],  # (val_buffer, val_buffer_state)
+    train_data: tuple[Any, Any],
+    val_data: tuple[Any, Any],
     world_model: LatentFlowWorldModel,
     action_flow: ActionFlow,
     optimizer: optax.GradientTransformation | None = None,
     steps_per_epoch: int | None = None,
     val_steps_per_epoch: int | None = None,
     max_epochs: int = 1000,
-    learning_rate: float = 3e-4,
+    learning_rate: optax.ScalarOrSchedule = 3e-4,
     max_patience: int = 25,
     return_best: bool = True,
     show_progress: bool = True,
-) -> tuple[ActionFlow, dict[str, list]]:
+) -> tuple[ActionFlow, dict[str, list[float]]]:
     """Behavior-cloning training loop for ActionFlow using Flashbax trajectory buffers."""
-    train_buffer, train_buffer_state = train_data
-    val_buffer, val_buffer_state = val_data
 
-    steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
-    val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
-    optimizer = optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(learning_rate))
+    def make_policy_loss(act_static: ActionFlow) -> BatchLossFn:
+        def loss_fn(
+            params: jtp.PyTree,
+            loss_key: jtp.Key[jtp.Array, ""],
+            exp: dict[str, jax.Array],
+        ) -> jtp.Float[jtp.Array, ""]:
+            return batched_act_trajectory_loss(
+                params,
+                act_static,
+                world_model,
+                loss_key,
+                exp["obs"],
+                exp["action"],
+                exp["done"],
+            )
 
-    act_params, act_static = eqx.partition(
-        action_flow,
-        filter_spec=lambda x: eqx.is_inexact_array(x),
-        is_leaf=lambda leaf: isinstance(leaf, paramax.NonTrainable),
-    )
-    best_params = act_params
-    opt_state = optimizer.init(act_params)
+        return loss_fn
 
-    act_train_step, act_eval_step = _build_policy_step_fns(
-        train_buffer=train_buffer,
-        train_buffer_state=train_buffer_state,
-        val_buffer=val_buffer,
-        val_buffer_state=val_buffer_state,
-        act_static=act_static,
+    return _run_supervised_training(
+        key=key,
+        train_data=train_data,
+        val_data=val_data,
+        model=action_flow,
+        make_loss_fn=make_policy_loss,
         optimizer=optimizer,
+        steps_per_epoch=steps_per_epoch,
+        val_steps_per_epoch=val_steps_per_epoch,
+        max_epochs=max_epochs,
+        learning_rate=learning_rate,
+        max_patience=max_patience,
+        return_best=return_best,
+        show_progress=show_progress,
     )
-
-    losses: dict[str, list] = {"train": [], "val": []}
-    loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
-
-    for _ in loop:
-        train_batch_losses = []
-        for _ in range(steps_per_epoch):
-            key, subkey = jax.random.split(key)
-            act_params, opt_state, loss_i = act_train_step(act_params, opt_state, world_model, subkey)
-            train_batch_losses.append(loss_i)
-        losses["train"].append(jnp.mean(jnp.array(train_batch_losses)).item())
-
-        val_batch_losses = []
-        for _ in range(val_steps_per_epoch):
-            key, subkey = jax.random.split(key)
-            val_batch_losses.append(act_eval_step(act_params, world_model, subkey))
-        losses["val"].append(jnp.mean(jnp.array(val_batch_losses)).item())
-
-        loop.set_postfix({k: f"{v[-1]:.4f}" for k, v in losses.items()})
-        if losses["val"][-1] == min(losses["val"]):
-            best_params = act_params
-        elif count_fruitless(losses["val"]) > max_patience:
-            loop.set_postfix_str(f"{loop.postfix} (Max patience reached)")
-            break
-
-    final_params = best_params if return_best else act_params
-    return eqx.combine(final_params, act_static), losses
 
 
 @jtp.jaxtyped(typechecker=beartype)
@@ -383,7 +335,7 @@ def latent_imagination_trajectory(
     # 3. Roll out `horizon` steps in latent space using prior flow
     def scan_fn(
         carry: tuple[jax.Array, jax.Array, jax.Array, jtp.PRNGKeyArray],
-        _: None,
+        _unused: None,
     ) -> tuple[
         tuple[jax.Array, jax.Array, jax.Array, jtp.PRNGKeyArray],
         tuple[jax.Array, jax.Array, jax.Array, jax.Array],
@@ -413,18 +365,6 @@ def latent_imagination_trajectory(
     log_probs = jnp.concatenate([first_log_prob[None], future_log_probs[:-1]], axis=0)
 
     return zs, actions, hiddens, log_probs
-
-
-def _compute_epoch_steps(buffer: Any, buffer_state: Any) -> int:
-    """Compute default gradient steps per epoch from Flashbax buffer shapes."""
-    B, T = buffer_state.experience["obs"].shape[:2]
-
-    # Probe sample_batch_size and sample_sequence_length without executing computation
-    sample_shape = jax.eval_shape(buffer.sample, buffer_state, jax.random.key(0))
-    batch_size, seq_len = sample_shape.experience["obs"].shape[:2]
-
-    chunks_per_traj = max(1, int(T) // int(seq_len))
-    return max(1, (int(B) * chunks_per_traj) // int(batch_size))
 
 
 def _aggregate_imagination_metrics(
@@ -529,7 +469,7 @@ def _build_imagination_step_fns(
         c_params: jtp.PyTree,
         target_c_params: jtp.PyTree,
         a_opt_state: jtp.PyTree,
-        c_opt_state: jtp.PyTree,
+        c_opt_state: optax.OptState,
         wm: LatentFlowWorldModel,
         epoch_key: jtp.Key[jtp.Array, ""],
         update_actor: jax.Array,
@@ -625,129 +565,3 @@ def _build_imagination_step_fns(
         return {k: jnp.mean(v) for k, v in step_metrics.items()}
 
     return train_epoch, eval_epoch
-
-
-@jtp.jaxtyped(typechecker=beartype)
-def imagination_training_loop(
-    key: jtp.Key[jtp.Array, ""],
-    train_data: tuple[Any, Any],
-    val_data: tuple[Any, Any],
-    world_model: LatentFlowWorldModel,
-    action_flow: ActionFlow,
-    critic: Critic,
-    actor_optimizer: optax.GradientTransformation | None = None,
-    critic_optimizer: optax.GradientTransformation | None = None,
-    steps_per_epoch: int | None = None,
-    val_steps_per_epoch: int | None = None,
-    horizon: int = 15,
-    max_epochs: int = 1000,
-    actor_lr: float = 1e-4,
-    critic_lr: float = 3e-4,
-    critic_warmup_epochs: int = 5,
-    target_tau: float = 0.02,
-    gamma: float = 0.99,
-    lambda_: float = 0.95,
-    entropy_coef: float = 1e-3,
-    huber_delta: float = 1.0,
-    max_patience: int = 25,
-    return_best: bool = True,
-    show_progress: bool = True,
-) -> tuple[ActionFlow, Critic, dict[str, list[float]]]:
-    """Actor-critic latent imagination training loop using Flashbax trajectory buffers."""
-    train_buffer, train_buffer_state = train_data
-    val_buffer, val_buffer_state = val_data
-
-    steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
-    val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
-
-    actor_optimizer = actor_optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(actor_lr))
-    critic_optimizer = critic_optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(critic_lr))
-
-    partition_spec = {
-        "filter_spec": lambda x: eqx.is_inexact_array(x),
-        "is_leaf": lambda leaf: isinstance(leaf, paramax.NonTrainable),
-    }
-    act_params, act_static = eqx.partition(action_flow, **partition_spec)
-    crit_params, crit_static = eqx.partition(critic, **partition_spec)
-    target_crit_params = crit_params
-
-    best_act_params, best_crit_params = act_params, crit_params
-    act_opt_state = actor_optimizer.init(act_params)
-    crit_opt_state = critic_optimizer.init(crit_params)
-
-    train_epoch, eval_epoch = _build_imagination_step_fns(
-        train_buffer=train_buffer,
-        train_buffer_state=train_buffer_state,
-        val_buffer=val_buffer,
-        val_buffer_state=val_buffer_state,
-        act_static=act_static,
-        crit_static=crit_static,
-        actor_optimizer=actor_optimizer,
-        critic_optimizer=critic_optimizer,
-        steps_per_epoch=steps_per_epoch,
-        val_steps_per_epoch=val_steps_per_epoch,
-        horizon=horizon,
-        target_tau=target_tau,
-        gamma=gamma,
-        lambda_=lambda_,
-        entropy_coef=entropy_coef,
-        huber_delta=huber_delta,
-    )
-
-    history: dict[str, list[float]] = {
-        "train_actor": [],
-        "train_critic": [],
-        "train_return": [],
-        "train_reward": [],
-        "val_actor": [],
-        "val_critic": [],
-        "val_return": [],
-        "val_reward": [],
-    }
-
-    loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
-
-    for epoch in loop:
-        update_actor = jnp.asarray(epoch >= critic_warmup_epochs)
-        key, train_key, val_key = jax.random.split(key, 3)
-
-        (
-            act_params,
-            crit_params,
-            target_crit_params,
-            act_opt_state,
-            crit_opt_state,
-            train_metrics,
-        ) = train_epoch(
-            act_params,
-            crit_params,
-            target_crit_params,
-            act_opt_state,
-            crit_opt_state,
-            world_model,
-            train_key,
-            update_actor,
-        )
-
-        val_metrics = eval_epoch(act_params, crit_params, target_crit_params, world_model, val_key)
-
-        _aggregate_imagination_metrics(train_metrics, "train", history)
-        _aggregate_imagination_metrics(val_metrics, "val", history)
-
-        loop.set_postfix({
-            "tr_crit": f"{history['train_critic'][-1]:.3f}",
-            "val_rew": f"{history['val_reward'][-1]:.3f}",
-            "val_ret": f"{history['val_return'][-1]:.3f}",
-        })
-
-        if epoch >= critic_warmup_epochs:
-            post_warmup_val = history["val_return"][critic_warmup_epochs:]
-            if history["val_return"][-1] == max(post_warmup_val):
-                best_act_params, best_crit_params = act_params, crit_params
-            elif count_fruitless([-r for r in post_warmup_val]) > max_patience:
-                loop.set_postfix_str(f"{loop.postfix} (Max patience reached)")
-                break
-
-    final_act_params = best_act_params if return_best else act_params
-    final_crit_params = best_crit_params if return_best else crit_params
-    return eqx.combine(final_act_params, act_static), eqx.combine(final_crit_params, crit_static), history
