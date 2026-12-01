@@ -1,4 +1,4 @@
-"""Online MC-PILCO loop: collect data -> persist to Vault -> retrain world model & policy."""
+"""Online MC-PILCO loop: collect data -> persist to Vault -> retrain world model & imagination policy."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -83,7 +83,7 @@ def evaluate_and_record(
     camera_id: int = 0,
     fps: int = 30,
     output_dir: str | Path = "videos/acrobot_online",
-    tag: str = "iter0",
+    tag: str = "iter00",
 ) -> float:
     """Evaluate closed-loop policy in dm_control and save rollout videos to MP4."""
     out_path = Path(output_dir)
@@ -149,8 +149,7 @@ def main() -> None:
 
     # Online MC-PILCO settings
     num_online_iterations = 5
-
-    max_buffer_time_axis = 4000  # Holds up to 20 trajectories per batch row (64 * 4000 = 256k steps)
+    max_buffer_time_axis = 4000
 
     # 1. Initialize or load existing Vault buffer
     if vault_dir.exists():
@@ -196,7 +195,9 @@ def main() -> None:
         )
         vault.write(buffer_state)
 
+    # Match Flashbax's fixed add_batch_size (32) from the loaded/initialized buffer
     online_trajectories_per_iter = int(buffer_state.experience["obs"].shape[0])
+
     # 2. Initialize model templates
     key, wm_key, act_key, critic_key = jax.random.split(key, 4)
     action_dim = env.action_spec().shape[0]
@@ -224,10 +225,69 @@ def main() -> None:
         key=critic_key,
     )
 
-    # Load existing checkpoints from your completed offline run
-    dynamics = eqx.tree_deserialise_leaves("world_model.eqx", world_model_template)
-    policy = eqx.tree_deserialise_leaves("imagination_policy.eqx", action_flow_template)
-    critic = eqx.tree_deserialise_leaves("imagination_critic.eqx", critic_template)
+    # Load or train initial offline checkpoints
+    wm_path = Path("world_model.eqx")
+    bc_act_path = Path("action_model.eqx")
+    img_act_path = Path("imagination_policy.eqx")
+    img_crit_path = Path("imagination_critic.eqx")
+
+    if wm_path.exists() and img_act_path.exists() and img_crit_path.exists():
+        print("Loading trained offline checkpoints...")
+        dynamics = eqx.tree_deserialise_leaves(wm_path, world_model_template)
+        policy = eqx.tree_deserialise_leaves(img_act_path, action_flow_template)
+        critic = eqx.tree_deserialise_leaves(img_crit_path, critic_template)
+    else:
+        train_buffer, train_buffer_state = load_buffer_from_vault(
+            vault_name=vault_name,
+            vault_uid=vault_uid,
+            batch_size=sample_batch_size,
+            sample_seq_len=sample_seq_len,
+            rel_dir=rel_dir,
+            percentiles=(0, 90),
+        )
+        val_buffer, val_buffer_state = load_buffer_from_vault(
+            vault_name=vault_name,
+            vault_uid=vault_uid,
+            batch_size=val_batch_size,
+            sample_seq_len=sample_seq_len,
+            rel_dir=rel_dir,
+            percentiles=(90, 100),
+        )
+
+        if wm_path.exists():
+            dynamics = eqx.tree_deserialise_leaves(wm_path, world_model_template)
+        else:
+            key, subkey = jax.random.split(key)
+            dynamics, _ = world_training_loop(
+                subkey,
+                (train_buffer, train_buffer_state),
+                (val_buffer, val_buffer_state),
+                world_model_template,
+            )
+            eqx.tree_serialise_leaves(wm_path, dynamics)
+
+        if bc_act_path.exists():
+            bc_policy = eqx.tree_deserialise_leaves(bc_act_path, action_flow_template)
+        else:
+            key, subkey = jax.random.split(key)
+            bc_policy, _ = policy_training_loop(
+                subkey,
+                (train_buffer, train_buffer_state),
+                (val_buffer, val_buffer_state),
+                dynamics,
+                action_flow_template,
+            )
+            eqx.tree_serialise_leaves(bc_act_path, bc_policy)
+        policy, critic, _ = imagination_training_loop(
+            subkey,
+            (train_buffer, train_buffer_state),
+            (val_buffer, val_buffer_state),
+            dynamics,
+            bc_policy,
+            critic_template,
+        )
+        eqx.tree_serialise_leaves(img_act_path, policy)
+        eqx.tree_serialise_leaves(img_crit_path, critic)
 
     # Evaluate initial policy before online collection
     key, eval_key = jax.random.split(key)
@@ -292,7 +352,7 @@ def main() -> None:
             percentiles=(90, 100),
         )
 
-        # 3d. Fine-tune World Model on expanded dataset (shorter max_epochs / lower lr for warm-start)
+        # 3d. Fine-tune World Model with capped steps_per_epoch so runtime stays constant
         print(f"[Iter {iteration}] Retraining World Model...")
         key, wm_train_key = jax.random.split(key)
         dynamics, _ = world_training_loop(
@@ -300,27 +360,16 @@ def main() -> None:
             (train_buffer, train_buffer_state),
             (val_buffer, val_buffer_state),
             dynamics,
+            steps_per_epoch=40,
+            val_steps_per_epoch=10,
             max_epochs=150,
             learning_rate=1e-4,
             max_patience=15,
         )
-        eqx.tree_serialise_leaves("world_model.eqx", dynamics)
+        eqx.tree_serialise_leaves(wm_path, dynamics)
         eqx.tree_serialise_leaves(f"world_model_iter{iteration:02d}.eqx", dynamics)
-        # 3e. Optional: briefly re-anchor behavior policy on updated data before imagination
-        print(f"[Iter {iteration}] Fine-tuning Behavior Policy...")
-        key, bc_train_key = jax.random.split(key)
-        policy, _ = policy_training_loop(
-            bc_train_key,
-            (train_buffer, train_buffer_state),
-            (val_buffer, val_buffer_state),
-            dynamics,
-            policy,
-            max_epochs=50,
-            learning_rate=1e-4,
-            max_patience=10,
-        )
-        eqx.tree_serialise_leaves("action_model.eqx", policy)
-        # 3f. Jointly optimize Actor & Critic via latent imagination under updated World Model
+
+        # 3e. Jointly optimize Actor & Critic via latent imagination (skip BC to preserve RL policy)
         print(f"[Iter {iteration}] Training Imagination Actor-Critic...")
         key, img_train_key = jax.random.split(key)
         policy, critic, _ = imagination_training_loop(
@@ -330,16 +379,20 @@ def main() -> None:
             dynamics,
             policy,
             critic,
+            steps_per_epoch=40,
+            val_steps_per_epoch=10,
             max_epochs=200,
-            actor_lr=5e-5,
-            critic_lr=1.5e-4,
-            critic_warmup_epochs=3,
+            actor_lr=1e-4,
+            critic_lr=3e-4,
+            critic_warmup_epochs=5,
             max_patience=15,
         )
-        eqx.tree_serialise_leaves("imagination_policy.eqx", policy)
-        eqx.tree_serialise_leaves("imagination_critic.eqx", critic)
+        eqx.tree_serialise_leaves(img_act_path, policy)
+        eqx.tree_serialise_leaves(img_crit_path, critic)
         eqx.tree_serialise_leaves(f"imagination_policy_iter{iteration:02d}.eqx", policy)
-        # 3g. Closed-loop evaluation + MP4 recording
+        eqx.tree_serialise_leaves(f"imagination_critic_iter{iteration:02d}.eqx", critic)
+
+        # 3f. Closed-loop evaluation + MP4 recording
         key, eval_key = jax.random.split(key)
         evaluate_and_record(
             env=env,

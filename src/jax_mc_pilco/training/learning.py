@@ -407,7 +407,7 @@ def _build_imagination_step_fns(
             jtp.PyTree,
             jtp.PyTree,
             jtp.PyTree,
-            jtp.PyTree,
+            optax.OptState,
             LatentFlowWorldModel,
             jtp.Key[jtp.Array, ""],
             jax.Array,
@@ -565,3 +565,129 @@ def _build_imagination_step_fns(
         return {k: jnp.mean(v) for k, v in step_metrics.items()}
 
     return train_epoch, eval_epoch
+
+
+@jtp.jaxtyped(typechecker=beartype)
+def imagination_training_loop(
+    key: jtp.Key[jtp.Array, ""],
+    train_data: tuple[Any, Any],
+    val_data: tuple[Any, Any],
+    world_model: LatentFlowWorldModel,
+    action_flow: ActionFlow,
+    critic: Critic,
+    actor_optimizer: optax.GradientTransformation | None = None,
+    critic_optimizer: optax.GradientTransformation | None = None,
+    steps_per_epoch: int | None = None,
+    val_steps_per_epoch: int | None = None,
+    horizon: int = 15,
+    max_epochs: int = 1000,
+    actor_lr: float = 1e-4,
+    critic_lr: float = 3e-4,
+    critic_warmup_epochs: int = 5,
+    target_tau: float = 0.02,
+    gamma: float = 0.99,
+    lambda_: float = 0.95,
+    entropy_coef: float = 1e-3,
+    huber_delta: float = 1.0,
+    max_patience: int = 25,
+    return_best: bool = True,
+    show_progress: bool = True,
+) -> tuple[ActionFlow, Critic, dict[str, list[float]]]:
+    """Actor-critic latent imagination training loop using Flashbax trajectory buffers."""
+    train_buffer, train_buffer_state = train_data
+    val_buffer, val_buffer_state = val_data
+
+    steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
+    val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
+
+    actor_optimizer = actor_optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(actor_lr))
+    critic_optimizer = critic_optimizer or optax.chain(optax.clip_by_global_norm(1.0), optax.adam(critic_lr))
+
+    partition_spec = {
+        "filter_spec": lambda x: eqx.is_inexact_array(x),
+        "is_leaf": lambda leaf: isinstance(leaf, paramax.NonTrainable),
+    }
+    act_params, act_static = eqx.partition(action_flow, **partition_spec)
+    crit_params, crit_static = eqx.partition(critic, **partition_spec)
+    target_crit_params = crit_params
+
+    best_act_params, best_crit_params = act_params, crit_params
+    act_opt_state = actor_optimizer.init(act_params)
+    crit_opt_state = critic_optimizer.init(crit_params)
+
+    train_epoch, eval_epoch = _build_imagination_step_fns(
+        train_buffer=train_buffer,
+        train_buffer_state=train_buffer_state,
+        val_buffer=val_buffer,
+        val_buffer_state=val_buffer_state,
+        act_static=act_static,
+        crit_static=crit_static,
+        actor_optimizer=actor_optimizer,
+        critic_optimizer=critic_optimizer,
+        steps_per_epoch=steps_per_epoch,
+        val_steps_per_epoch=val_steps_per_epoch,
+        horizon=horizon,
+        target_tau=target_tau,
+        gamma=gamma,
+        lambda_=lambda_,
+        entropy_coef=entropy_coef,
+        huber_delta=huber_delta,
+    )
+
+    history: dict[str, list[float]] = {
+        "train_actor": [],
+        "train_critic": [],
+        "train_return": [],
+        "train_reward": [],
+        "val_actor": [],
+        "val_critic": [],
+        "val_return": [],
+        "val_reward": [],
+    }
+
+    loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
+
+    for epoch in loop:
+        update_actor = jnp.asarray(epoch >= critic_warmup_epochs)
+        key, train_key, val_key = jax.random.split(key, 3)
+
+        (
+            act_params,
+            crit_params,
+            target_crit_params,
+            act_opt_state,
+            crit_opt_state,
+            train_metrics,
+        ) = train_epoch(
+            act_params,
+            crit_params,
+            target_crit_params,
+            act_opt_state,
+            crit_opt_state,
+            world_model,
+            train_key,
+            update_actor,
+        )
+
+        val_metrics = eval_epoch(act_params, crit_params, target_crit_params, world_model, val_key)
+
+        _aggregate_imagination_metrics(train_metrics, "train", history)
+        _aggregate_imagination_metrics(val_metrics, "val", history)
+
+        loop.set_postfix({
+            "tr_crit": f"{history['train_critic'][-1]:.3f}",
+            "val_rew": f"{history['val_reward'][-1]:.3f}",
+            "val_ret": f"{history['val_return'][-1]:.3f}",
+        })
+
+        if epoch >= critic_warmup_epochs:
+            post_warmup_val = history["val_return"][critic_warmup_epochs:]
+            if history["val_return"][-1] == max(post_warmup_val):
+                best_act_params, best_crit_params = act_params, crit_params
+            elif count_fruitless([-r for r in post_warmup_val]) > max_patience:
+                loop.set_postfix_str(f"{loop.postfix} (Max patience reached)")
+                break
+
+    final_act_params = best_act_params if return_best else act_params
+    final_crit_params = best_crit_params if return_best else crit_params
+    return eqx.combine(final_act_params, act_static), eqx.combine(final_crit_params, crit_static), history
