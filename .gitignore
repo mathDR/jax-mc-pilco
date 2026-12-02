@@ -172,4 +172,4 @@ cython_debug/
 .DS_Store
 
 # Equinox saved weights
-.eqx
+*.eqx
