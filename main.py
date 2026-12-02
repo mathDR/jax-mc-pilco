@@ -1,4 +1,4 @@
-"""Online MC-PILCO loop: collect data -> persist to Vault -> retrain world model & imagination policy."""
+"""Online MC-PILCO loop: curious flow-entropy data collection -> Vault -> retrain world model & imagination policy."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -30,30 +30,66 @@ def _policy_step(
     obs_uint8_chw: jax.Array,
     prev_hidden: jax.Array,
     key: jax.Array,
+    num_action_candidates: int = 16,
+    num_prior_samples: int = 8,
+    exploration_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
-    """Encode uint8 CHW observation, sample latent z_t and action a_t, and update GRU hidden state."""
-    post_key, act_key = jax.random.split(key)
+    """Select action using either Best-of-N MAP (beta=0) or Reward + Prior Flow Entropy (beta>0)."""
+    post_key, act_key, dyn_key = jax.random.split(key, 3)
     obs_norm = obs_uint8_chw.astype(jnp.float32) / 255.0 - 0.5
 
+    # 1. Infer current posterior latent state z_t
     embed_t = world_model.encoder(obs_norm)
     z_t, _ = world_model.posterior_sample_and_log_prob(post_key, embed_t, prev_hidden)
-    action_t, _ = action_flow.sample_and_log_prob(act_key, z_t, prev_hidden)
-    next_hidden = world_model.step_hidden(z_t, action_t, prev_hidden)
-    return action_t, next_hidden
+
+    # 2. Sample N on-manifold candidate actions from ActionFlow
+    act_keys = jax.random.split(act_key, num_action_candidates)
+    cand_actions, act_log_probs = jax.vmap(
+        action_flow.sample_and_log_prob,
+        in_axes=(0, None, None),
+    )(act_keys, z_t, prev_hidden)
+
+    if exploration_beta == 0.0:
+        # Pure exploitation: pick highest-density (MAP) candidate action
+        best_action = cand_actions[jnp.argmax(act_log_probs)]
+    else:
+        # Curiosity exploration: score candidates by E[r_next] - beta * E[log p_prior(z_next | z_t, a, h_t)]
+        def score_candidate(action: jax.Array, cand_key: jax.Array) -> jax.Array:
+            sample_keys = jax.random.split(cand_key, num_prior_samples)
+
+            def eval_prior_sample(s_key: jax.Array) -> tuple[jax.Array, jax.Array]:
+                next_z, next_hidden = world_model.predict_next_state_and_hidden(
+                    s_key, z_t, action, prev_hidden
+                )
+                prior_lp = world_model.prior_log_prob(z_t, next_z, next_hidden)
+                pred_rew = world_model.predict_reward(next_z, next_hidden)
+                return pred_rew, prior_lp
+
+            rews, prior_lps = jax.vmap(eval_prior_sample)(sample_keys)
+            # -mean(prior_lps) estimates differential entropy H(Z_{t+1} | z_t, a, h_t)
+            return jnp.mean(rews) - exploration_beta * jnp.mean(prior_lps)
+
+        cand_keys = jax.random.split(dyn_key, num_action_candidates)
+        scores = jax.vmap(score_candidate)(cand_actions, cand_keys)
+        best_action = cand_actions[jnp.argmax(scores)]
+
+    # 3. Advance GRU hidden state with the selected action
+    next_hidden = world_model.step_hidden(z_t, best_action, prev_hidden)
+    return best_action, next_hidden
 
 
 def make_recurrent_policy_fn(
     world_model: LatentFlowWorldModel,
     action_flow: ActionFlow,
     traj_length: int,
+    exploration_beta: float = 0.05,
 ) -> Callable[[jax.Array, NDArray[Any]], NDArray[Any]]:
-    """Build a stateful `(key, obs) -> action` callback compatible with `collect_data`."""
+    """Build a stateful `(key, obs) -> action` callback with prior-flow curiosity for `collect_data`."""
     hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
     step_in_traj = 0
 
     def policy_fn(key: jax.Array, obs: NDArray[Any]) -> NDArray[Any]:
         nonlocal hidden, step_in_traj
-        # Reset recurrent belief state at the start of every trajectory in `collect_data`
         if step_in_traj % traj_length == 0:
             hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
 
@@ -63,6 +99,7 @@ def make_recurrent_policy_fn(
             obs_uint8_chw=jnp.asarray(obs),
             prev_hidden=hidden,
             key=key,
+            exploration_beta=exploration_beta,
         )
         step_in_traj += 1
         return np.asarray(action_jax, dtype=np.float32)
@@ -75,7 +112,7 @@ def evaluate_and_record(
     world_model: LatentFlowWorldModel,
     action_flow: ActionFlow,
     key: jax.Array,
-    num_episodes: int = 3,
+    num_episodes: int = 5,
     max_steps: int = 500,
     action_repeat: int = 2,
     policy_img_size: int = 64,
@@ -85,7 +122,7 @@ def evaluate_and_record(
     output_dir: str | Path = "videos/acrobot_online",
     tag: str = "iter00",
 ) -> float:
-    """Evaluate closed-loop policy in dm_control and save rollout videos to MP4."""
+    """Evaluate closed-loop policy (exploration_beta=0.0 MAP selection) and save rollouts to MP4."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -107,7 +144,14 @@ def evaluate_and_record(
 
             obs_chw = jnp.asarray(np.transpose(policy_frame, (2, 0, 1)))
             key, step_key = jax.random.split(key)
-            action_jax, hidden = _policy_step(world_model, action_flow, obs_chw, hidden, step_key)
+            action_jax, hidden = _policy_step(
+                world_model=world_model,
+                action_flow=action_flow,
+                obs_uint8_chw=obs_chw,
+                prev_hidden=hidden,
+                key=step_key,
+                exploration_beta=0.0,
+            )
             action = np.clip(np.asarray(action_jax, dtype=np.float32), act_low, act_high)
 
             done = False
@@ -147,9 +191,10 @@ def main() -> None:
     action_repeat = 2
     img_size = 64
 
-    # Online MC-PILCO settings
+    # Online MC-PILCO + Prior-Entropy Curiosity settings
     num_online_iterations = 5
     max_buffer_time_axis = 4000
+    exploration_beta = 0.05  # Weight on world-model prior flow differential entropy (-log p)
 
     # 1. Initialize or load existing Vault buffer
     if vault_dir.exists():
@@ -195,7 +240,6 @@ def main() -> None:
         )
         vault.write(buffer_state)
 
-    # Match Flashbax's fixed add_batch_size (32) from the loaded/initialized buffer
     online_trajectories_per_iter = int(buffer_state.experience["obs"].shape[0])
 
     # 2. Initialize model templates
@@ -225,7 +269,6 @@ def main() -> None:
         key=critic_key,
     )
 
-    # Load or train initial offline checkpoints
     wm_path = Path("world_model.eqx")
     bc_act_path = Path("action_model.eqx")
     img_act_path = Path("imagination_policy.eqx")
@@ -278,6 +321,8 @@ def main() -> None:
                 action_flow_template,
             )
             eqx.tree_serialise_leaves(bc_act_path, bc_policy)
+
+        key, subkey = jax.random.split(key)
         policy, critic, _ = imagination_training_loop(
             subkey,
             (train_buffer, train_buffer_state),
@@ -289,29 +334,30 @@ def main() -> None:
         eqx.tree_serialise_leaves(img_act_path, policy)
         eqx.tree_serialise_leaves(img_crit_path, critic)
 
-    # Evaluate initial policy before online collection
+    # Evaluate initial policy with MAP selection (exploration_beta=0.0)
     key, eval_key = jax.random.split(key)
     evaluate_and_record(
         env=env,
         world_model=dynamics,
         action_flow=policy,
         key=eval_key,
-        num_episodes=3,
+        num_episodes=5,
         max_steps=500,
         action_repeat=action_repeat,
         tag="iter00_initial",
     )
 
-    # 3. Online MC-PILCO Loop: Collect On-Policy Data -> Write Vault -> Retrain WM & Imagination Policy
+    # 3. Online MC-PILCO Loop: Curious Data Collection -> Write Vault -> Retrain WM & Policy
     for iteration in range(1, num_online_iterations + 1):
         print(f"\n{'=' * 60}\nOnline MC-PILCO Iteration {iteration}/{num_online_iterations}\n{'=' * 60}")
 
-        # 3a. Collect new trajectories using current learned policy
+        # 3a. Collect new trajectories maximizing E[reward] + beta * H(Z_{t+1} | z_t, a, h_t)
         key, collect_key = jax.random.split(key)
         recurrent_policy = make_recurrent_policy_fn(
             world_model=dynamics,
             action_flow=policy,
             traj_length=traj_length,
+            exploration_beta=exploration_beta,
         )
         buffer, buffer_state = collect_data(
             env,
@@ -352,7 +398,7 @@ def main() -> None:
             percentiles=(90, 100),
         )
 
-        # 3d. Fine-tune World Model with capped steps_per_epoch so runtime stays constant
+        # 3d. Fine-tune World Model
         print(f"[Iter {iteration}] Retraining World Model...")
         key, wm_train_key = jax.random.split(key)
         dynamics, _ = world_training_loop(
@@ -369,7 +415,7 @@ def main() -> None:
         eqx.tree_serialise_leaves(wm_path, dynamics)
         eqx.tree_serialise_leaves(f"world_model_iter{iteration:02d}.eqx", dynamics)
 
-        # 3e. Jointly optimize Actor & Critic via latent imagination (skip BC to preserve RL policy)
+        # 3e. Jointly optimize Actor & Critic via latent imagination
         print(f"[Iter {iteration}] Training Imagination Actor-Critic...")
         key, img_train_key = jax.random.split(key)
         policy, critic, _ = imagination_training_loop(
@@ -392,14 +438,14 @@ def main() -> None:
         eqx.tree_serialise_leaves(f"imagination_policy_iter{iteration:02d}.eqx", policy)
         eqx.tree_serialise_leaves(f"imagination_critic_iter{iteration:02d}.eqx", critic)
 
-        # 3f. Closed-loop evaluation + MP4 recording
+        # 3f. Closed-loop evaluation (MAP selection) + MP4 recording
         key, eval_key = jax.random.split(key)
         evaluate_and_record(
             env=env,
             world_model=dynamics,
             action_flow=policy,
             key=eval_key,
-            num_episodes=3,
+            num_episodes=5,
             max_steps=500,
             action_repeat=action_repeat,
             tag=f"iter{iteration:02d}",

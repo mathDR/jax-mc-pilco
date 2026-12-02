@@ -41,26 +41,25 @@ def _compute_epoch_steps(buffer: Any, buffer_state: Any) -> int:
 
 def _build_supervised_epoch_fns(
     train_buffer: Any,
-    train_buffer_state: Any,
     val_buffer: Any,
-    val_buffer_state: Any,
     batch_loss_fn: BatchLossFn,
     optimizer: optax.GradientTransformation,
     steps_per_epoch: int,
     val_steps_per_epoch: int,
 ) -> tuple[
     Callable[
-        [jtp.PyTree, jtp.Key[jtp.Array, ""], optax.OptState],
+        [jtp.PyTree, jtp.PyTree, jtp.Key[jtp.Array, ""], optax.OptState],
         tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]],
     ],
-    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], jtp.Float[jtp.Array, ""]],
+    Callable[[jtp.PyTree, jtp.PyTree, jtp.Key[jtp.Array, ""]], jtp.Float[jtp.Array, ""]],
 ]:
-    """Build jitted train_epoch (scan) and eval_epoch (map) functions for single-optimizer models."""
+    """Build jitted train_epoch (scan) and eval_epoch (map) functions with explicit buffer states."""
 
     @eqx.filter_jit
     @eqx.debug.assert_max_traces(max_traces=1)
     def train_epoch(
         params: jtp.PyTree,
+        train_buf_state: jtp.PyTree,
         epoch_key: jtp.Key[jtp.Array, ""],
         opt_state: optax.OptState,
     ) -> tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]]:
@@ -70,7 +69,7 @@ def _build_supervised_epoch_fns(
         ) -> tuple[tuple[jtp.PyTree, optax.OptState], jtp.Float[jtp.Array, ""]]:
             cur_params, cur_opt_state = carry
             sample_key, loss_key = jax.random.split(step_key)
-            exp = train_buffer.sample(train_buffer_state, sample_key).experience
+            exp = train_buffer.sample(train_buf_state, sample_key).experience
 
             loss_value, grads = eqx.filter_value_and_grad(batch_loss_fn)(cur_params, loss_key, exp)
             updates, new_opt_state = optimizer.update(grads, cur_opt_state, params=cur_params)
@@ -84,11 +83,12 @@ def _build_supervised_epoch_fns(
     @eqx.debug.assert_max_traces(max_traces=1)
     def eval_epoch(
         params: jtp.PyTree,
+        val_buf_state: jtp.PyTree,
         epoch_key: jtp.Key[jtp.Array, ""],
     ) -> jtp.Float[jtp.Array, ""]:
         def eval_step_fn(step_key: jtp.PRNGKeyArray) -> jtp.Float[jtp.Array, ""]:
             sample_key, loss_key = jax.random.split(step_key)
-            exp = val_buffer.sample(val_buffer_state, sample_key).experience
+            exp = val_buffer.sample(val_buf_state, sample_key).experience
             return batch_loss_fn(params, loss_key, exp)
 
         val_keys = jax.random.split(epoch_key, val_steps_per_epoch)
@@ -130,9 +130,7 @@ def _run_supervised_training(
 
     train_epoch, eval_epoch = _build_supervised_epoch_fns(
         train_buffer=train_buffer,
-        train_buffer_state=train_buffer_state,
         val_buffer=val_buffer,
-        val_buffer_state=val_buffer_state,
         batch_loss_fn=make_loss_fn(static),
         optimizer=optimizer,
         steps_per_epoch=steps_per_epoch,
@@ -144,8 +142,8 @@ def _run_supervised_training(
 
     for _ in loop:
         key, train_key, val_key = jax.random.split(key, 3)
-        params, opt_state, train_loss = train_epoch(params, train_key, opt_state)
-        val_loss = eval_epoch(params, val_key)
+        params, opt_state, train_loss = train_epoch(params, train_buffer_state, train_key, opt_state)
+        val_loss = eval_epoch(params, val_buffer_state, val_key)
 
         losses["train"].append(float(train_loss.item()))
         losses["val"].append(float(val_loss.item()))
@@ -385,9 +383,7 @@ def _aggregate_imagination_metrics(
 
 def _build_imagination_step_fns(
     train_buffer: Any,
-    train_buffer_state: Any,
     val_buffer: Any,
-    val_buffer_state: Any,
     act_static: ActionFlow,
     crit_static: Critic,
     actor_optimizer: optax.GradientTransformation,
@@ -408,6 +404,7 @@ def _build_imagination_step_fns(
             jtp.PyTree,
             jtp.PyTree,
             optax.OptState,
+            jtp.PyTree,
             LatentFlowWorldModel,
             jtp.Key[jtp.Array, ""],
             jax.Array,
@@ -426,13 +423,14 @@ def _build_imagination_step_fns(
             jtp.PyTree,
             jtp.PyTree,
             jtp.PyTree,
+            jtp.PyTree,
             LatentFlowWorldModel,
             jtp.Key[jtp.Array, ""],
         ],
         dict[str, jax.Array],
     ],
 ]:
-    """Build jitted train_epoch and eval_epoch functions for latent imagination."""
+    """Build jitted train_epoch and eval_epoch functions with explicit buffer states."""
 
     def loss_fn(
         params: tuple[jtp.PyTree, jtp.PyTree],
@@ -470,6 +468,7 @@ def _build_imagination_step_fns(
         target_c_params: jtp.PyTree,
         a_opt_state: jtp.PyTree,
         c_opt_state: optax.OptState,
+        train_buf_state: jtp.PyTree,
         wm: LatentFlowWorldModel,
         epoch_key: jtp.Key[jtp.Array, ""],
         update_actor: jax.Array,
@@ -491,7 +490,7 @@ def _build_imagination_step_fns(
             cur_a_params, cur_c_params, cur_target_c_params, cur_a_opt, cur_c_opt = carry
 
             sample_key, loss_key = jax.random.split(step_key)
-            exp = train_buffer.sample(train_buffer_state, sample_key).experience
+            exp = train_buffer.sample(train_buf_state, sample_key).experience
 
             (_, metrics), (act_grads, crit_grads) = eqx.filter_value_and_grad(loss_fn, has_aux=True)(
                 (cur_a_params, cur_c_params),
@@ -542,12 +541,13 @@ def _build_imagination_step_fns(
         a_params: jtp.PyTree,
         c_params: jtp.PyTree,
         target_c_params: jtp.PyTree,
+        val_buf_state: jtp.PyTree,
         wm: LatentFlowWorldModel,
         epoch_key: jtp.Key[jtp.Array, ""],
     ) -> dict[str, jax.Array]:
         def eval_step_fn(step_key: jtp.PRNGKeyArray) -> dict[str, jax.Array]:
             sample_key, loss_key = jax.random.split(step_key)
-            exp = val_buffer.sample(val_buffer_state, sample_key).experience
+            exp = val_buffer.sample(val_buf_state, sample_key).experience
 
             _, metrics = loss_fn(
                 (a_params, c_params),
@@ -617,9 +617,7 @@ def imagination_training_loop(
 
     train_epoch, eval_epoch = _build_imagination_step_fns(
         train_buffer=train_buffer,
-        train_buffer_state=train_buffer_state,
         val_buffer=val_buffer,
-        val_buffer_state=val_buffer_state,
         act_static=act_static,
         crit_static=crit_static,
         actor_optimizer=actor_optimizer,
@@ -664,12 +662,20 @@ def imagination_training_loop(
             target_crit_params,
             act_opt_state,
             crit_opt_state,
+            train_buffer_state,
             world_model,
             train_key,
             update_actor,
         )
 
-        val_metrics = eval_epoch(act_params, crit_params, target_crit_params, world_model, val_key)
+        val_metrics = eval_epoch(
+            act_params,
+            crit_params,
+            target_crit_params,
+            val_buffer_state,
+            world_model,
+            val_key,
+        )
 
         _aggregate_imagination_metrics(train_metrics, "train", history)
         _aggregate_imagination_metrics(val_metrics, "val", history)
