@@ -19,6 +19,7 @@ classifiers = [
 ]
 dependencies = [
     "ale-py>=0.11.2",
+    "beartype>=0.13.1",
     "diffrax>=0.5.0",
     "dm-control>=1.0.37",
     "dm-tree>=0.1.8",
@@ -137,6 +138,7 @@ ignore = [
     "ARG001",  # Allow unused function arguments (useful for pytest fixtures)
     "F811",    # Allow redefinition of unused functions (useful for overriding fixtures)
 ]
+"main.py" = ["E402"]
 
 [tool.ruff.format]
 preview = true

@@ -27,6 +27,37 @@ ModelT = TypeVar("ModelT", bound=eqx.Module)
 BatchLossFn = Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""], dict[str, jax.Array]], jtp.Float[jtp.Array, ""]]
 
 
+def _iter_prefetched_chunks(
+    sample_cpu_fn: Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], dict[str, jax.Array]],
+    buffer_state: jtp.PyTree,
+    epoch_key: jtp.Key[jtp.Array, ""],
+    total_steps: int,
+    chunk_size: int = 8,
+) -> Any:
+    """Yield `(chunk_loss_keys, gpu_exp_chunk)` by sampling `chunk_size` batches on CPU via vmap."""
+    cpu_device = jax.devices("cpu")[0]
+    gpu_device = jax.devices()[0]
+
+    # Vectorized CPU sampler: samples `N` batches in parallel in host RAM
+    @jax.jit(device=cpu_device)
+    def sample_chunk_cpu(
+        buf_state: jtp.PyTree,
+        sample_keys: jtp.Key[jtp.Array, " chunk"],
+    ) -> dict[str, jax.Array]:
+        return jax.vmap(sample_cpu_fn, in_axes=(None, 0))(buf_state, sample_keys)
+
+    step_keys = jax.random.split(epoch_key, total_steps)
+    for start in range(0, total_steps, chunk_size):
+        chunk_keys = step_keys[start : start + chunk_size]
+        sample_keys, loss_keys = jax.vmap(jax.random.split)(chunk_keys).swapaxes(0, 1)
+
+        sample_keys_cpu = jax.device_put(sample_keys, cpu_device)
+        exp_chunk_cpu = sample_chunk_cpu(buffer_state, sample_keys_cpu)
+        exp_chunk_gpu = jax.device_put(exp_chunk_cpu, gpu_device)
+
+        yield loss_keys, exp_chunk_gpu
+
+
 def _compute_epoch_steps(buffer: Any, buffer_state: Any) -> int:
     """Compute default gradient steps per epoch from Flashbax buffer shapes."""
     B, T = buffer_state.experience["obs"].shape[:2]
@@ -39,62 +70,69 @@ def _compute_epoch_steps(buffer: Any, buffer_state: Any) -> int:
     return max(1, (int(B) * chunks_per_traj) // int(batch_size))
 
 
-def _build_supervised_epoch_fns(
+def _build_supervised_step_fns(
     train_buffer: Any,
     val_buffer: Any,
     batch_loss_fn: BatchLossFn,
     optimizer: optax.GradientTransformation,
-    steps_per_epoch: int,
-    val_steps_per_epoch: int,
 ) -> tuple[
+    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], dict[str, jax.Array]],
+    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], dict[str, jax.Array]],
     Callable[
-        [jtp.PyTree, jtp.PyTree, jtp.Key[jtp.Array, ""], optax.OptState],
-        tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]],
+        [jtp.PyTree, optax.OptState, jtp.Key[jtp.Array, " chunk"], dict[str, jax.Array]],
+        tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, " chunk"]],
     ],
-    Callable[[jtp.PyTree, jtp.PyTree, jtp.Key[jtp.Array, ""]], jtp.Float[jtp.Array, ""]],
+    Callable[
+        [jtp.PyTree, jtp.Key[jtp.Array, " chunk"], dict[str, jax.Array]],
+        jtp.Float[jtp.Array, " chunk"],
+    ],
 ]:
-    """Build jitted train_epoch (scan) and eval_epoch (map) functions with explicit buffer states."""
+    """Build CPU-pinned buffer samplers and GPU-jitted chunked model update/eval functions."""
+    cpu_device = jax.devices("cpu")[0]
+
+    @jax.jit(device=cpu_device)
+    def sample_train_cpu(buf_state: jtp.PyTree, sample_key: jtp.Key[jtp.Array, ""]) -> dict[str, jax.Array]:
+        return cast(dict[str, jax.Array], train_buffer.sample(buf_state, sample_key).experience)
+
+    @jax.jit(device=cpu_device)
+    def sample_val_cpu(buf_state: jtp.PyTree, sample_key: jtp.Key[jtp.Array, ""]) -> dict[str, jax.Array]:
+        return cast(dict[str, jax.Array], val_buffer.sample(buf_state, sample_key).experience)
 
     @eqx.filter_jit
-    @eqx.debug.assert_max_traces(max_traces=1)
-    def train_epoch(
+    def train_chunk(
         params: jtp.PyTree,
-        train_buf_state: jtp.PyTree,
-        epoch_key: jtp.Key[jtp.Array, ""],
         opt_state: optax.OptState,
-    ) -> tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, ""]]:
+        loss_keys: jtp.Key[jtp.Array, " chunk"],
+        exp_chunk: dict[str, jax.Array],
+    ) -> tuple[jtp.PyTree, optax.OptState, jtp.Float[jtp.Array, " chunk"]]:
         def step_fn(
             carry: tuple[jtp.PyTree, optax.OptState],
-            step_key: jtp.PRNGKeyArray,
+            step_inputs: tuple[jtp.PRNGKeyArray, dict[str, jax.Array]],
         ) -> tuple[tuple[jtp.PyTree, optax.OptState], jtp.Float[jtp.Array, ""]]:
             cur_params, cur_opt_state = carry
-            sample_key, loss_key = jax.random.split(step_key)
-            exp = train_buffer.sample(train_buf_state, sample_key).experience
-
+            loss_key, exp = step_inputs
             loss_value, grads = eqx.filter_value_and_grad(batch_loss_fn)(cur_params, loss_key, exp)
             updates, new_opt_state = optimizer.update(grads, cur_opt_state, params=cur_params)
             return (eqx.apply_updates(cur_params, updates), new_opt_state), loss_value
 
-        step_keys = jax.random.split(epoch_key, steps_per_epoch)
-        (new_params, new_opt_state), batch_losses = jax.lax.scan(step_fn, (params, opt_state), step_keys)
-        return new_params, new_opt_state, jnp.mean(batch_losses)
+        (new_params, new_opt_state), chunk_losses = jax.lax.scan(step_fn, (params, opt_state), (loss_keys, exp_chunk))
+        return new_params, new_opt_state, chunk_losses
 
     @eqx.filter_jit
-    @eqx.debug.assert_max_traces(max_traces=1)
-    def eval_epoch(
+    def eval_chunk(
         params: jtp.PyTree,
-        val_buf_state: jtp.PyTree,
-        epoch_key: jtp.Key[jtp.Array, ""],
-    ) -> jtp.Float[jtp.Array, ""]:
-        def eval_step_fn(step_key: jtp.PRNGKeyArray) -> jtp.Float[jtp.Array, ""]:
-            sample_key, loss_key = jax.random.split(step_key)
-            exp = val_buffer.sample(val_buf_state, sample_key).experience
+        loss_keys: jtp.Key[jtp.Array, " chunk"],
+        exp_chunk: dict[str, jax.Array],
+    ) -> jtp.Float[jtp.Array, " chunk"]:
+        def eval_step_fn(
+            step_inputs: tuple[jtp.PRNGKeyArray, dict[str, jax.Array]],
+        ) -> jtp.Float[jtp.Array, ""]:
+            loss_key, exp = step_inputs
             return batch_loss_fn(params, loss_key, exp)
 
-        val_keys = jax.random.split(epoch_key, val_steps_per_epoch)
-        return jnp.mean(jax.lax.map(eval_step_fn, val_keys))
+        return cast(jtp.Float[jtp.Array, " chunk"], jax.lax.map(eval_step_fn, (loss_keys, exp_chunk)))
 
-    return train_epoch, eval_epoch
+    return sample_train_cpu, sample_val_cpu, train_chunk, eval_chunk
 
 
 def _run_supervised_training(
@@ -112,9 +150,15 @@ def _run_supervised_training(
     return_best: bool = True,
     show_progress: bool = True,
 ) -> tuple[ModelT, dict[str, list[float]]]:
-    """Generic fused training loop with early stopping for single-optimizer Equinox models."""
+    """Generic training loop with CPU-pinned replay buffers and early stopping."""
+    cpu_device = jax.devices("cpu")[0]
+
     train_buffer, train_buffer_state = train_data
     val_buffer, val_buffer_state = val_data
+
+    # Ensure the entire pixel replay buffers reside in system RAM, not GPU VRAM
+    train_buffer_state = jax.device_put(train_buffer_state, cpu_device)
+    val_buffer_state = jax.device_put(val_buffer_state, cpu_device)
 
     steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
     val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
@@ -128,13 +172,11 @@ def _run_supervised_training(
     best_params = params
     opt_state = optimizer.init(params)
 
-    train_epoch, eval_epoch = _build_supervised_epoch_fns(
+    sample_train_cpu, sample_val_cpu, train_chunk, eval_chunk = _build_supervised_step_fns(
         train_buffer=train_buffer,
         val_buffer=val_buffer,
         batch_loss_fn=make_loss_fn(static),
         optimizer=optimizer,
-        steps_per_epoch=steps_per_epoch,
-        val_steps_per_epoch=val_steps_per_epoch,
     )
 
     losses: dict[str, list[float]] = {"train": [], "val": []}
@@ -142,8 +184,26 @@ def _run_supervised_training(
 
     for _ in loop:
         key, train_key, val_key = jax.random.split(key, 3)
-        params, opt_state, train_loss = train_epoch(params, train_buffer_state, train_key, opt_state)
-        val_loss = eval_epoch(params, val_buffer_state, val_key)
+
+        # Training epoch: prefetch 8 batches at a time on CPU, scan 8 steps on GPU
+        epoch_train_losses = []
+        for loss_keys, exp_chunk_gpu in _iter_prefetched_chunks(
+            sample_train_cpu, train_buffer_state, train_key, steps_per_epoch, chunk_size=8
+        ):
+            params, opt_state, chunk_losses = train_chunk(params, opt_state, loss_keys, exp_chunk_gpu)
+            epoch_train_losses.append(chunk_losses)
+
+        train_loss = jnp.mean(jnp.concatenate(epoch_train_losses))
+
+        # Validation epoch
+        epoch_val_losses = []
+        for loss_keys, exp_chunk_gpu in _iter_prefetched_chunks(
+            sample_val_cpu, val_buffer_state, val_key, val_steps_per_epoch, chunk_size=8
+        ):
+            chunk_losses = eval_chunk(params, loss_keys, exp_chunk_gpu)
+            epoch_val_losses.append(chunk_losses)
+
+        val_loss = jnp.mean(jnp.concatenate(epoch_val_losses))
 
         losses["train"].append(float(train_loss.item()))
         losses["val"].append(float(val_loss.item()))
@@ -388,8 +448,6 @@ def _build_imagination_step_fns(
     crit_static: Critic,
     actor_optimizer: optax.GradientTransformation,
     critic_optimizer: optax.GradientTransformation,
-    steps_per_epoch: int,
-    val_steps_per_epoch: int,
     horizon: int,
     target_tau: float,
     gamma: float,
@@ -397,6 +455,8 @@ def _build_imagination_step_fns(
     entropy_coef: float,
     huber_delta: float,
 ) -> tuple[
+    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], dict[str, jax.Array]],
+    Callable[[jtp.PyTree, jtp.Key[jtp.Array, ""]], dict[str, jax.Array]],
     Callable[
         [
             jtp.PyTree,
@@ -404,10 +464,10 @@ def _build_imagination_step_fns(
             jtp.PyTree,
             jtp.PyTree,
             optax.OptState,
-            jtp.PyTree,
             LatentFlowWorldModel,
             jtp.Key[jtp.Array, ""],
             jax.Array,
+            dict[str, jax.Array],
         ],
         tuple[
             jtp.PyTree,
@@ -423,14 +483,23 @@ def _build_imagination_step_fns(
             jtp.PyTree,
             jtp.PyTree,
             jtp.PyTree,
-            jtp.PyTree,
             LatentFlowWorldModel,
             jtp.Key[jtp.Array, ""],
+            dict[str, jax.Array],
         ],
         dict[str, jax.Array],
     ],
 ]:
-    """Build jitted train_epoch and eval_epoch functions with explicit buffer states."""
+    """Build CPU-pinned buffer samplers and GPU-jitted single-step actor-critic imagination functions."""
+    cpu_device = jax.devices("cpu")[0]
+
+    @jax.jit(device=cpu_device)
+    def sample_train_cpu(buf_state: jtp.PyTree, sample_key: jtp.Key[jtp.Array, ""]) -> dict[str, jax.Array]:
+        return cast(dict[str, jax.Array], train_buffer.sample(buf_state, sample_key).experience)
+
+    @jax.jit(device=cpu_device)
+    def sample_val_cpu(buf_state: jtp.PyTree, sample_key: jtp.Key[jtp.Array, ""]) -> dict[str, jax.Array]:
+        return cast(dict[str, jax.Array], val_buffer.sample(buf_state, sample_key).experience)
 
     def loss_fn(
         params: tuple[jtp.PyTree, jtp.PyTree],
@@ -462,16 +531,16 @@ def _build_imagination_step_fns(
 
     @eqx.filter_jit
     @eqx.debug.assert_max_traces(max_traces=1)
-    def train_epoch(
+    def train_step(
         a_params: jtp.PyTree,
         c_params: jtp.PyTree,
         target_c_params: jtp.PyTree,
         a_opt_state: jtp.PyTree,
         c_opt_state: optax.OptState,
-        train_buf_state: jtp.PyTree,
         wm: LatentFlowWorldModel,
-        epoch_key: jtp.Key[jtp.Array, ""],
+        loss_key: jtp.Key[jtp.Array, ""],
         update_actor: jax.Array,
+        exp: dict[str, jax.Array],
     ) -> tuple[
         jtp.PyTree,
         jtp.PyTree,
@@ -480,91 +549,61 @@ def _build_imagination_step_fns(
         optax.OptState,
         dict[str, jax.Array],
     ]:
-        def step_fn(
-            carry: tuple[jtp.PyTree, jtp.PyTree, jtp.PyTree, jtp.PyTree, optax.OptState],
-            step_key: jtp.PRNGKeyArray,
-        ) -> tuple[
-            tuple[jtp.PyTree, jtp.PyTree, jtp.PyTree, jtp.PyTree, optax.OptState],
-            dict[str, jax.Array],
-        ]:
-            cur_a_params, cur_c_params, cur_target_c_params, cur_a_opt, cur_c_opt = carry
-
-            sample_key, loss_key = jax.random.split(step_key)
-            exp = train_buffer.sample(train_buf_state, sample_key).experience
-
-            (_, metrics), (act_grads, crit_grads) = eqx.filter_value_and_grad(loss_fn, has_aux=True)(
-                (cur_a_params, cur_c_params),
-                cur_target_c_params,
-                wm,
-                loss_key,
-                exp["obs"],
-                exp["action"],
-                exp["done"],
-            )
-
-            crit_updates, new_c_opt = critic_optimizer.update(crit_grads, cur_c_opt, params=cur_c_params)
-            new_c_params = eqx.apply_updates(cur_c_params, crit_updates)
-            new_target_c_params = optax.incremental_update(new_c_params, cur_target_c_params, step_size=target_tau)
-
-            def apply_actor_step(
-                operand: tuple[jtp.PyTree, jtp.PyTree, jtp.PyTree],
-            ) -> tuple[jtp.PyTree, jtp.PyTree]:
-                p, opt_s, g = operand
-                updates, new_opt_s = actor_optimizer.update(g, opt_s, params=p)
-                return eqx.apply_updates(p, updates), new_opt_s
-
-            new_a_params, new_a_opt = cast(
-                tuple[jtp.PyTree, jtp.PyTree],
-                jax.lax.cond(
-                    update_actor,
-                    apply_actor_step,
-                    lambda operand: (operand[0], operand[1]),
-                    (cur_a_params, cur_a_opt, act_grads),
-                ),
-            )
-
-            return (new_a_params, new_c_params, new_target_c_params, new_a_opt, new_c_opt), metrics
-
-        step_keys = jax.random.split(epoch_key, steps_per_epoch)
-        (new_a_params, new_c_params, new_target_c_params, new_a_opt, new_c_opt), step_metrics = jax.lax.scan(
-            step_fn,
-            (a_params, c_params, target_c_params, a_opt_state, c_opt_state),
-            step_keys,
+        (_, metrics), (act_grads, crit_grads) = eqx.filter_value_and_grad(loss_fn, has_aux=True)(
+            (a_params, c_params),
+            target_c_params,
+            wm,
+            loss_key,
+            exp["obs"],
+            exp["action"],
+            exp["done"],
         )
 
-        epoch_metrics = {k: jnp.mean(v) for k, v in step_metrics.items()}
-        return new_a_params, new_c_params, new_target_c_params, new_a_opt, new_c_opt, epoch_metrics
+        crit_updates, new_c_opt = critic_optimizer.update(crit_grads, c_opt_state, params=c_params)
+        new_c_params = eqx.apply_updates(c_params, crit_updates)
+        new_target_c_params = optax.incremental_update(new_c_params, target_c_params, step_size=target_tau)
+
+        def apply_actor_step(
+            operand: tuple[jtp.PyTree, jtp.PyTree, jtp.PyTree],
+        ) -> tuple[jtp.PyTree, jtp.PyTree]:
+            p, opt_s, g = operand
+            updates, new_opt_s = actor_optimizer.update(g, opt_s, params=p)
+            return eqx.apply_updates(p, updates), new_opt_s
+
+        new_a_params, new_a_opt = cast(
+            tuple[jtp.PyTree, jtp.PyTree],
+            jax.lax.cond(
+                update_actor,
+                apply_actor_step,
+                lambda operand: (operand[0], operand[1]),
+                (a_params, a_opt_state, act_grads),
+            ),
+        )
+
+        return new_a_params, new_c_params, new_target_c_params, new_a_opt, new_c_opt, metrics
 
     @eqx.filter_jit
     @eqx.debug.assert_max_traces(max_traces=1)
-    def eval_epoch(
+    def eval_step(
         a_params: jtp.PyTree,
         c_params: jtp.PyTree,
         target_c_params: jtp.PyTree,
-        val_buf_state: jtp.PyTree,
         wm: LatentFlowWorldModel,
-        epoch_key: jtp.Key[jtp.Array, ""],
+        loss_key: jtp.Key[jtp.Array, ""],
+        exp: dict[str, jax.Array],
     ) -> dict[str, jax.Array]:
-        def eval_step_fn(step_key: jtp.PRNGKeyArray) -> dict[str, jax.Array]:
-            sample_key, loss_key = jax.random.split(step_key)
-            exp = val_buffer.sample(val_buf_state, sample_key).experience
+        _, metrics = loss_fn(
+            (a_params, c_params),
+            target_c_params,
+            wm,
+            loss_key,
+            exp["obs"],
+            exp["action"],
+            exp["done"],
+        )
+        return metrics
 
-            _, metrics = loss_fn(
-                (a_params, c_params),
-                target_c_params,
-                wm,
-                loss_key,
-                exp["obs"],
-                exp["action"],
-                exp["done"],
-            )
-            return metrics
-
-        val_keys = jax.random.split(epoch_key, val_steps_per_epoch)
-        step_metrics = jax.lax.map(eval_step_fn, val_keys)
-        return {k: jnp.mean(v) for k, v in step_metrics.items()}
-
-    return train_epoch, eval_epoch
+    return sample_train_cpu, sample_val_cpu, train_step, eval_step
 
 
 @jtp.jaxtyped(typechecker=beartype)
@@ -593,9 +632,16 @@ def imagination_training_loop(
     return_best: bool = True,
     show_progress: bool = True,
 ) -> tuple[ActionFlow, Critic, dict[str, list[float]]]:
-    """Actor-critic latent imagination training loop using Flashbax trajectory buffers."""
+    """Actor-critic latent imagination training loop using CPU-pinned Flashbax buffers."""
+    cpu_device = jax.devices("cpu")[0]
+    gpu_device = jax.devices()[0]
+
     train_buffer, train_buffer_state = train_data
     val_buffer, val_buffer_state = val_data
+
+    # Keep full pixel replay buffers in host RAM, not GPU VRAM
+    train_buffer_state = jax.device_put(train_buffer_state, cpu_device)
+    val_buffer_state = jax.device_put(val_buffer_state, cpu_device)
 
     steps_per_epoch = steps_per_epoch or _compute_epoch_steps(train_buffer, train_buffer_state)
     val_steps_per_epoch = val_steps_per_epoch or _compute_epoch_steps(val_buffer, val_buffer_state)
@@ -615,15 +661,13 @@ def imagination_training_loop(
     act_opt_state = actor_optimizer.init(act_params)
     crit_opt_state = critic_optimizer.init(crit_params)
 
-    train_epoch, eval_epoch = _build_imagination_step_fns(
+    sample_train_cpu, sample_val_cpu, train_step, eval_step = _build_imagination_step_fns(
         train_buffer=train_buffer,
         val_buffer=val_buffer,
         act_static=act_static,
         crit_static=crit_static,
         actor_optimizer=actor_optimizer,
         critic_optimizer=critic_optimizer,
-        steps_per_epoch=steps_per_epoch,
-        val_steps_per_epoch=val_steps_per_epoch,
         horizon=horizon,
         target_tau=target_tau,
         gamma=gamma,
@@ -649,33 +693,57 @@ def imagination_training_loop(
         update_actor = jnp.asarray(epoch >= critic_warmup_epochs)
         key, train_key, val_key = jax.random.split(key, 3)
 
-        (
-            act_params,
-            crit_params,
-            target_crit_params,
-            act_opt_state,
-            crit_opt_state,
-            train_metrics,
-        ) = train_epoch(
-            act_params,
-            crit_params,
-            target_crit_params,
-            act_opt_state,
-            crit_opt_state,
-            train_buffer_state,
-            world_model,
-            train_key,
-            update_actor,
-        )
+        # Training epoch
+        train_step_keys = jax.random.split(train_key, steps_per_epoch)
+        epoch_train_metrics: list[dict[str, jax.Array]] = []
+        for step_key in train_step_keys:
+            sample_key, loss_key = jax.random.split(step_key)
+            sample_key_cpu = jax.device_put(sample_key, cpu_device)
+            exp_cpu = sample_train_cpu(train_buffer_state, sample_key_cpu)
+            exp_gpu = jax.device_put(exp_cpu, gpu_device)
 
-        val_metrics = eval_epoch(
-            act_params,
-            crit_params,
-            target_crit_params,
-            val_buffer_state,
-            world_model,
-            val_key,
-        )
+            (
+                act_params,
+                crit_params,
+                target_crit_params,
+                act_opt_state,
+                crit_opt_state,
+                step_metrics,
+            ) = train_step(
+                act_params,
+                crit_params,
+                target_crit_params,
+                act_opt_state,
+                crit_opt_state,
+                world_model,
+                loss_key,
+                update_actor,
+                exp_gpu,
+            )
+            epoch_train_metrics.append(step_metrics)
+
+        train_metrics = {k: jnp.mean(jnp.stack([m[k] for m in epoch_train_metrics])) for k in epoch_train_metrics[0]}
+
+        # Validation epoch
+        val_step_keys = jax.random.split(val_key, val_steps_per_epoch)
+        epoch_val_metrics: list[dict[str, jax.Array]] = []
+        for step_key in val_step_keys:
+            sample_key, loss_key = jax.random.split(step_key)
+            sample_key_cpu = jax.device_put(sample_key, cpu_device)
+            exp_cpu = sample_val_cpu(val_buffer_state, sample_key_cpu)
+            exp_gpu = jax.device_put(exp_cpu, gpu_device)
+
+            step_metrics = eval_step(
+                act_params,
+                crit_params,
+                target_crit_params,
+                world_model,
+                loss_key,
+                exp_gpu,
+            )
+            epoch_val_metrics.append(step_metrics)
+
+        val_metrics = {k: jnp.mean(jnp.stack([m[k] for m in epoch_val_metrics])) for k in epoch_val_metrics[0]}
 
         _aggregate_imagination_metrics(train_metrics, "train", history)
         _aggregate_imagination_metrics(val_metrics, "val", history)

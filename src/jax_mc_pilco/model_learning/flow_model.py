@@ -5,13 +5,20 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jaxtyping as jtp
-import paramax
 from beartype import beartype
 from flowjax.bijections import RationalQuadraticSpline
 from flowjax.distributions import AbstractDistribution, MultivariateNormal, Transformed
 from flowjax.flows import masked_autoregressive_flow
+from paramax import NonTrainable, non_trainable, unwrap
 
 from jax_mc_pilco.model_learning.codecs import Decoder, Encoder
+
+StateVec = jtp.Float[jtp.Array, " state_dim"]
+ActionVec = jtp.Float[jtp.Array, " action_dim"]
+HiddenVec = jtp.Float[jtp.Array, " hidden_dim"]
+PRNGKey = jtp.Key[jtp.Array, ""]
+
+
 
 EPSILON = 1e-5
 
@@ -55,8 +62,8 @@ class ConditionalMVN(AbstractDistribution):
             key=key,
         )
         rows, cols = jnp.tril_indices(dim, k=-1)
-        self.tril_rows = paramax.non_trainable(rows)
-        self.tril_cols = paramax.non_trainable(cols)
+        self.tril_rows = non_trainable(rows)
+        self.tril_cols = non_trainable(cols)
 
     def _loc_and_chol(
         self,
@@ -68,8 +75,8 @@ class ConditionalMVN(AbstractDistribution):
         loc = self.max_loc * jnp.tanh(loc_raw / self.max_loc)
         diag = 1e-4 + (self.max_scale - 1e-4) * jax.nn.sigmoid(diag_raw)
         off_diag = self.max_scale * jnp.tanh(off_diag_raw / self.max_scale)
-        rows = paramax.unwrap(self.tril_rows)
-        cols = paramax.unwrap(self.tril_cols)
+        rows = unwrap(self.tril_rows)
+        cols = unwrap(self.tril_cols)
         L = jnp.zeros((self.dim, self.dim), dtype=out.dtype)
         L = L.at[rows, cols].set(off_diag)
         L = L + jnp.diag(diag)
@@ -103,35 +110,39 @@ class FlowDynamics(eqx.Module):
 
     flow: Transformed
     memory: eqx.nn.GRUCell
-    state_high: jtp.Array
-    state_low: jtp.Array
-    state_mean: jtp.Array
-    state_std: jtp.Array
+    state_mean: StateVec | NonTrainable
+    state_std: StateVec | NonTrainable
+    delta_mean: StateVec | NonTrainable
+    delta_std: StateVec | NonTrainable
 
     def __init__(
         self,
-        key: jtp.Key[jtp.Array, ""],
+        key: PRNGKey,
         state_dim: int,
         action_dim: int,
-        state_low: jax.Array,
-        state_high: jax.Array,
         hidden_dim: int = 128,
         flow_layers: int = 4,
         *,
-        state_mean: jax.Array | None = None,
-        state_std: jax.Array | None = None,
+        state_mean: StateVec | None = None,
+        state_std: StateVec| None = None,
+        delta_mean: StateVec | None = None,
+        delta_std: StateVec| None = None,
         base_flow: Transformed | None = None,
     ):
-        # Context consists of current normalized state and taken action
         cond_dim = state_dim + action_dim
-        self.state_low = paramax.non_trainable(jnp.broadcast_to(state_low, (state_dim,)))
-        self.state_high = paramax.non_trainable(jnp.broadcast_to(state_high, (state_dim,)))
         if state_mean is None:
             state_mean = jnp.zeros((state_dim,))
         if state_std is None:
             state_std = jnp.ones((state_dim,))
-        self.state_mean = paramax.non_trainable(state_mean)
-        self.state_std = paramax.non_trainable(jnp.where(state_std < 1e-6, 1.0, state_std))
+        if delta_mean is None:
+            delta_mean = jnp.zeros((state_dim,))
+        if delta_std is None:
+            delta_std = jnp.ones((state_dim,))
+        self.state_mean = non_trainable(state_mean)
+        self.state_std = non_trainable(jnp.where(state_std < 1e-6, 1.0, state_std))
+        self.delta_mean = non_trainable(delta_mean)
+        self.delta_std = non_trainable(jnp.where(delta_std < 1e-6, 1.0, delta_std))
+
         memory_key, norm_flow_key = jax.random.split(key, 2)
         self.memory = eqx.nn.GRUCell(input_size=cond_dim, hidden_size=hidden_dim, key=memory_key)
         if base_flow is None:
@@ -147,72 +158,70 @@ class FlowDynamics(eqx.Module):
         self.flow = base_flow
 
     @jtp.jaxtyped(typechecker=beartype)
-    def normalize_state(self, state: jax.Array) -> jax.Array:
-        ret_array: jax.Array = (state - paramax.unwrap(self.state_mean)) / paramax.unwrap(self.state_std)
+    def normalize_state(self, state: StateVec) -> StateVec:
+        ret_array: jax.Array = (state - unwrap(self.state_mean)) / unwrap(self.state_std)
         return ret_array
 
     @jtp.jaxtyped(typechecker=beartype)
-    def unnormalize_state(self, norm_state: jax.Array) -> jax.Array:
-        ret_array: jax.Array = norm_state * paramax.unwrap(self.state_std) + paramax.unwrap(self.state_mean)
+    def unnormalize_state(self, norm_state: StateVec) -> StateVec:
+        ret_array: jax.Array = norm_state * unwrap(self.state_std) + unwrap(self.state_mean)
         return ret_array
 
     @jtp.jaxtyped(typechecker=beartype)
     def step_hidden(
         self,
-        prev_state: jax.Array,
-        prev_action: jax.Array,
-        prev_hidden: jax.Array,
-    ) -> jax.Array:
+        prev_state: StateVec,
+        prev_action: ActionVec,
+        prev_hidden: HiddenVec,
+    ) -> HiddenVec:
         """Advance recurrent hidden state using normalized state and action."""
         norm_state = self.normalize_state(prev_state)
         context = jnp.concatenate([norm_state, prev_action])
-        new_hidden: jax.Array = self.memory(context, prev_hidden)
+        new_hidden: HiddenVec = self.memory(context, prev_hidden)
         return new_hidden
 
-    @jtp.jaxtyped(typechecker=beartype)
-    def predict_next_state_and_hidden(
-        self,
-        key: jtp.Key[jtp.Array, ""],
-        prev_state: jax.Array,
-        prev_action: jax.Array,
-        prev_hidden: jax.Array,
-        bound_margin: float = 0.1,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Samples a structural residual transition delta and adds it to s_t."""
-        next_hidden = self.step_hidden(prev_state, prev_action, prev_hidden)
-        norm_state_delta = self.flow.sample(key, (), next_hidden)
-        state_delta = norm_state_delta * paramax.unwrap(self.state_std)
-        low = paramax.unwrap(self.state_low)
-        high = paramax.unwrap(self.state_high)
-        margin = bound_margin * (high - low)
-        next_state = jnp.clip(
-            prev_state + state_delta,
-            low - margin,
-            high + margin,
-        )
-        return next_state, next_hidden
 
     @jtp.jaxtyped(typechecker=beartype)
     def sample(
         self,
-        key: jtp.Key[jtp.Array, ""],
-        prev_state: jax.Array,
-        prev_action: jax.Array,
-        prev_hidden: jax.Array,
-    ) -> jax.Array:
+        key: PRNGKey,
+        prev_state: StateVec,
+        prev_action: ActionVec,
+        prev_hidden: HiddenVec,
+    ) -> StateVec:
         next_state, _ = self.predict_next_state_and_hidden(key, prev_state, prev_action, prev_hidden)
         return next_state
 
     @jtp.jaxtyped(typechecker=beartype)
+    def predict_next_state_and_hidden(
+        self,
+        key: PRNGKey,
+        prev_state: StateVec,
+        prev_action: ActionVec,
+        prev_hidden: HiddenVec,
+    ) -> tuple[StateVec, HiddenVec]:
+        """Samples a structural residual transition delta and adds it to s_t."""
+        next_hidden = self.step_hidden(prev_state, prev_action, prev_hidden)
+        norm_state_delta: StateVec = self.flow.sample(key, (), next_hidden)
+        delta_std: StateVec = unwrap(self.delta_std)
+        delta_mean: StateVec = unwrap(self.delta_mean)
+        state_delta = norm_state_delta * delta_std + delta_mean
+        next_state: StateVec = prev_state + state_delta
+        return next_state, next_hidden
+
+    @jtp.jaxtyped(typechecker=beartype)
     def log_prob(
         self,
-        prev_state: jax.Array,
-        next_state: jax.Array,
-        hidden: jax.Array,
-    ) -> jax.Array:
+        prev_state: StateVec,
+        next_state: StateVec,
+        hidden: HiddenVec,
+    ) -> jtp.Float[jtp.Array, ""]:
         """Calculates exact log-likelihood of the normalized state delta given hidden."""
-        norm_state_delta = self.normalize_state(next_state) - self.normalize_state(prev_state)
-        return self.flow.log_prob(norm_state_delta, hidden)
+        delta_std: StateVec = unwrap(self.delta_std)
+        delta_mean: StateVec = unwrap(self.delta_mean)
+        norm_delta = ((next_state - prev_state) - delta_mean) / delta_std
+        lp: jtp.Float[jtp.Array, ""] = self.flow.log_prob(norm_delta, hidden) - jnp.sum(jnp.log(delta_std))
+        return lp
 
 
 class LatentFlowWorldModel(eqx.Module):

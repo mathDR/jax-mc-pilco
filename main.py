@@ -1,4 +1,7 @@
 """Online MC-PILCO loop: curious flow-entropy data collection -> Vault -> retrain world model & imagination policy."""
+import multiprocessing as mp
+
+mp.set_start_method("spawn", force=True)
 
 from collections.abc import Callable
 from pathlib import Path

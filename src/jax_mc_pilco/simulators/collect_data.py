@@ -36,15 +36,15 @@ def load_buffer_from_vault(
     rel_dir: str = "vaults",
     percentiles: tuple[int, int] = (0, 100),
 ) -> tuple[TrajectoryBuffer, TrajectoryBufferState]:
-    # Load the saved buffer state (or a temporal slice via percentiles, e.g., (0, 90) for train, (90, 100) for val)
-    vault = Vault(
-        vault_name=vault_name,
-        rel_dir=rel_dir,
-        vault_uid=vault_uid,
-    )
-    buffer_state = vault.read(percentiles=percentiles)
+    cpu_device = jax.devices("cpu")[0]
+    with jax.default_device(cpu_device):
+        vault = Vault(
+            vault_name=vault_name,
+            rel_dir=rel_dir,
+            vault_uid=vault_uid,
+        )
+        buffer_state = vault.read(percentiles=percentiles)
 
-    # Reconstruct the matching Flashbax buffer functions using the loaded dimensions
     B, T = buffer_state.experience["obs"].shape[:2]
     buffer = create_trajectory_buffer(
         num_trajs=B,
@@ -159,34 +159,39 @@ def collect_data(
                 ts = env.reset()
             obs = _extract_obs(env, ts, use_pixels, img_size, camera_id)
 
-    # Create the Flashbax trajectory buffer if not provided
-    if replay_buffer is None:
-        max_time = max_buffer_time_axis if max_buffer_time_axis is not None else max(traj_length * 10, sample_seq_len)
-        buffer = fbx.make_trajectory_buffer(
-            max_length_time_axis=max_time,
-            min_length_time_axis=sample_seq_len,
-            sample_batch_size=sample_batch_size,
-            add_batch_size=num_trajectories,
-            sample_sequence_length=sample_seq_len,
-            period=1,
-        )
-        dummy_timestep = {
-            "obs": jnp.zeros(sample_obs.shape, dtype=jnp.dtype(sample_obs.dtype)),
-            "action": jnp.zeros(action_spec.shape, dtype=jnp.float32),
-            "reward": jnp.zeros((), dtype=jnp.float32),
-            "done": jnp.zeros((), dtype=jnp.bool_),
-        }
-        buffer_state = buffer.init(dummy_timestep)
-    else:
-        buffer, buffer_state = replay_buffer
+    cpu_device = jax.devices("cpu")[0]
+    with jax.default_device(cpu_device):
+        # Create the Flashbax trajectory buffer if not provided
+        if replay_buffer is None:
+            max_time = (
+                max_buffer_time_axis if max_buffer_time_axis is not None else max(traj_length * 10, sample_seq_len)
+            )
+            buffer = fbx.make_trajectory_buffer(
+                max_length_time_axis=max_time,
+                min_length_time_axis=sample_seq_len,
+                sample_batch_size=sample_batch_size,
+                add_batch_size=num_trajectories,
+                sample_sequence_length=sample_seq_len,
+                period=1,
+            )
+            dummy_timestep = {
+                "obs": jnp.zeros(sample_obs.shape, dtype=jnp.dtype(sample_obs.dtype)),
+                "action": jnp.zeros(action_spec.shape, dtype=jnp.float32),
+                "reward": jnp.zeros((), dtype=jnp.float32),
+                "done": jnp.zeros((), dtype=jnp.bool_),
+            }
+            buffer_state = buffer.init(dummy_timestep)
+        else:
+            buffer, buffer_state = replay_buffer
+            buffer_state = jax.device_put(buffer_state, cpu_device)
 
-    # Add the (B, T, ...) batch of trajectories into the Flashbax buffer
-    trajectory_batch = {
-        "obs": jnp.asarray(obs_buf),
-        "action": jnp.asarray(act_buf),
-        "reward": jnp.asarray(rew_buf),
-        "done": jnp.asarray(done_buf),
-    }
-    buffer_state = buffer.add(buffer_state, trajectory_batch)
+        # Add the (B, T, ...) batch of trajectories into the Flashbax buffer on CPU
+        trajectory_batch = {
+            "obs": jnp.asarray(obs_buf),
+            "action": jnp.asarray(act_buf),
+            "reward": jnp.asarray(rew_buf),
+            "done": jnp.asarray(done_buf),
+        }
+        buffer_state = buffer.add(buffer_state, trajectory_batch)
 
     return buffer, buffer_state
