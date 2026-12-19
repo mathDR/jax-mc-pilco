@@ -15,7 +15,6 @@ import numpy as np
 from dm_control import suite
 from flashbax.buffers.trajectory_buffer import TrajectoryBuffer, TrajectoryBufferState
 from flashbax.vault import Vault
-from jax_mc_pilco.policy_learning.warmup import warmup_encoder
 from numpy.typing import NDArray
 
 from jax_mc_pilco.model_learning.codecs import preprocess_image
@@ -28,6 +27,7 @@ from jax_mc_pilco.training.learning import (
     policy_training_loop,
     world_training_loop,
 )
+from jax_mc_pilco.training.warmup import warmup_encoder
 
 
 @eqx.filter_jit
