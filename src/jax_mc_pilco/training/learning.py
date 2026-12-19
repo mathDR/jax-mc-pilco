@@ -349,7 +349,7 @@ def latent_imagination_trajectory(
 
     # 1. Encode burn-in frames and infer posterior latent trajectory (frozen world model)
     embeds = jax.lax.stop_gradient(eqx.filter_vmap(world_model.encoder)(burn_in_obs[: NUM_BURN_IN_STEPS + 1]))
-    init_hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=embeds.dtype)
+    init_hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=embeds.dtype)
     init_z = jnp.zeros((world_model.latent_dim,), dtype=embeds.dtype)
 
     def burn_in_fn(

@@ -11,14 +11,13 @@ from flowjax.distributions import AbstractDistribution, MultivariateNormal, Tran
 from flowjax.flows import masked_autoregressive_flow
 from paramax import NonTrainable, non_trainable, unwrap
 
-from jax_mc_pilco.model_learning.codecs import Decoder, Encoder
+from jax_mc_pilco.model_learning.codecs import Decoder, Encoder, Image, gaussian_log_prob, gaussian_sample
 
 StateVec = jtp.Float[jtp.Array, " state_dim"]
+LatentVec = jtp.Float[jtp.Array, " latent_dim"]
 ActionVec = jtp.Float[jtp.Array, " action_dim"]
 HiddenVec = jtp.Float[jtp.Array, " hidden_dim"]
 PRNGKey = jtp.Key[jtp.Array, ""]
-
-
 
 EPSILON = 1e-5
 
@@ -103,7 +102,7 @@ class ConditionalMVN(AbstractDistribution):
         return loc + L @ z
 
 
-class FlowDynamics(eqx.Module):
+class FlowDynamicsWithState(eqx.Module):
     """
     Conditional Normalizing Flow dynamics model with GRUCell for recurrent memory.
     """
@@ -223,40 +222,121 @@ class FlowDynamics(eqx.Module):
         lp: jtp.Float[jtp.Array, ""] = self.flow.log_prob(norm_delta, hidden) - jnp.sum(jnp.log(delta_std))
         return lp
 
-
-class LatentFlowWorldModel(eqx.Module):
-    """Pixel world model composing Encoder, Decoder, Posterior, Reward head,
-    and your existing FlowDynamics module as the latent prior.
+class FlowDynamicsLatentState(eqx.Module):
+    """
+    Conditional Normalizing Flow dynamics model with GRUCell for recurrent memory.
+    Operates on Latent states.
     """
 
-    encoder: Encoder
+    flow: Transformed
+    memory: eqx.nn.GRUCell
+    context_norm: eqx.nn.LayerNorm
+    log_delta_scale: LatentVec | NonTrainable
+
+    def __init__(
+        self,
+        key: PRNGKey,
+        latent_dim: int,
+        action_dim: int,
+        hidden_dim: int = 128,
+        flow_layers: int = 4,
+        init_delta_scale: float | LatentVec = 0.1,
+        *,
+        base_flow: Transformed | None = None,
+    ):
+        cond_dim = latent_dim + action_dim
+        memory_key, norm_flow_key = jax.random.split(key, 2)
+        self.context_norm = eqx.nn.LayerNorm(cond_dim)
+
+        self.memory = eqx.nn.GRUCell(input_size=cond_dim, hidden_size=hidden_dim, key=memory_key)
+        scale: LatentVec = jnp.broadcast_to(jnp.asarray(init_delta_scale), (latent_dim,))
+        self.log_delta_scale = non_trainable(jnp.log(scale))
+
+        self.flow = base_flow if base_flow is not None else masked_autoregressive_flow(
+                key=norm_flow_key,
+                base_dist=MultivariateNormal(loc=jnp.zeros(latent_dim), covariance=jnp.eye(latent_dim)),
+                cond_dim=hidden_dim,
+                transformer=RationalQuadraticSpline(knots=12, interval=8, min_derivative=1e-2),
+                flow_layers=flow_layers,
+                invert=True,
+                nn_depth=2,
+            )
+
+    @jtp.jaxtyped(typechecker=beartype)
+    def step_hidden(
+        self,
+        prev_latent: LatentVec,
+        prev_action: ActionVec,
+        prev_hidden: HiddenVec,
+    ) -> HiddenVec:
+        """Advance recurrent hidden state using state and action."""
+        context = jnp.concatenate([prev_latent, prev_action])
+        next_hidden: HiddenVec = self.memory(context, prev_hidden)
+        return next_hidden
+
+    @jtp.jaxtyped(typechecker=beartype)
+    def predict_next_state_and_hidden(
+        self,
+        key: PRNGKey,
+        prev_latent: LatentVec,
+        prev_action: ActionVec,
+        prev_hidden: HiddenVec,
+    ) -> tuple[LatentVec, HiddenVec]:
+        log_scale: LatentVec = unwrap(self.log_delta_scale)
+        next_hidden = self.step_hidden(prev_latent, prev_action, prev_hidden)
+        norm_delta: LatentVec = self.flow.sample(key, (), next_hidden)
+        next_latent: LatentVec = prev_latent + norm_delta * jnp.exp(log_scale)
+        return next_latent, next_hidden
+
+    @jtp.jaxtyped(typechecker=beartype)
+    def sample(self, key: PRNGKey, prev_latent: LatentVec, prev_action: ActionVec,
+            prev_hidden: HiddenVec) -> LatentVec:
+        next_latent, _ = self.predict_next_state_and_hidden(key, prev_latent, prev_action, prev_hidden)
+        return next_latent
+
+    @jtp.jaxtyped(typechecker=beartype)
+    def log_prob(
+        self,
+        prev_latent: LatentVec,
+        next_latent: LatentVec,
+        hidden: HiddenVec,
+    ) -> jtp.Float[jtp.Array, ""]:
+        """Calculates exact log-likelihood of the state delta given hidden."""
+        log_scale: LatentVec = unwrap(self.log_delta_scale)
+        delta = (next_latent - prev_latent) / jnp.exp(log_scale)
+        return self.flow.log_prob(delta, hidden) - jnp.sum(log_scale)
+
+class LatentFlowWorldModel(eqx.Module):
+    encoder: Encoder                  # posterior q(z | image, h)
     decoder: Decoder
-    dynamics: FlowDynamics
-    posterior_net: eqx.nn.Sequential
+    dynamics: FlowDynamicsLatentState # prior p(z' | z, h')
     reward_net: eqx.nn.Sequential
     latent_dim: int = eqx.field(static=True)
 
     def __init__(
         self,
-        key: jtp.Key[jtp.Array, ""],
+        key: PRNGKey,
         action_dim: int,
         in_channels: int = 3,
         img_size: int = 64,
-        conv_channels: int = 64,
+        conv_channels: int = 32,
         num_spatial_layers: int = 4,
         latent_dim: int = 32,
         hidden_dim: int = 128,
         flow_layers: int = 4,
-        latent_bound: float = 10.0,
+        init_delta_scale: float | LatentVec = 0.1,
+        min_std: float = 0.1,
     ):
         self.latent_dim = latent_dim
-        k_enc, k_dec, k_dyn, k_post1, k_post2, k_rew1, k_rew2 = jax.random.split(key, 7)
-        spatial_out = img_size // (2**num_spatial_layers)
-        embed_dim = conv_channels * spatial_out * spatial_out
+        k_enc, k_dec, k_dyn, k_rew1, k_rew2 = jax.random.split(key, 5)
         self.encoder = Encoder(
+            latent_dim=latent_dim,
             in_channels=in_channels,
             hid_channels=conv_channels,
             num_spatial_layers=num_spatial_layers,
+            img_size=img_size,
+            hidden_dim=hidden_dim,
+            min_std=min_std,
             key=k_enc,
         )
         self.decoder = Decoder(
@@ -267,24 +347,14 @@ class LatentFlowWorldModel(eqx.Module):
             img_size=img_size,
             key=k_dec,
         )
-        # Reuse FlowDynamics directly in latent space (mean=0, std=1 by default)
-        self.dynamics = FlowDynamics(
+        self.dynamics = FlowDynamicsLatentState(
             key=k_dyn,
-            state_dim=latent_dim,
+            latent_dim=latent_dim,
             action_dim=action_dim,
-            state_low=jnp.full((latent_dim,), -latent_bound),
-            state_high=jnp.full((latent_dim,), latent_bound),
             hidden_dim=hidden_dim,
             flow_layers=flow_layers,
+            init_delta_scale=init_delta_scale,
         )
-        # Posterior q(z_t | h_t, e_t) -> (mean, raw_std)
-        self.posterior_net = eqx.nn.Sequential((
-            eqx.nn.Linear(hidden_dim + embed_dim, 256, key=k_post1),
-            eqx.nn.LayerNorm(256),
-            eqx.nn.Lambda(jax.nn.silu),
-            eqx.nn.Linear(256, 2 * latent_dim, key=k_post2),
-        ))
-        # Reward predictor r(z_t, h_t) -> scalar reward
         self.reward_net = eqx.nn.Sequential((
             eqx.nn.Linear(latent_dim + hidden_dim, 256, key=k_rew1),
             eqx.nn.LayerNorm(256),
@@ -292,58 +362,27 @@ class LatentFlowWorldModel(eqx.Module):
             eqx.nn.Linear(256, 1, key=k_rew2),
         ))
 
-    @property
-    def memory(self) -> eqx.nn.GRUCell:
-        """Expose dynamics.memory so existing code reading world_model.memory works."""
-        return self.dynamics.memory
-
-    def normalize_state(self, z: jax.Array) -> jax.Array:
-        return self.dynamics.normalize_state(z)
-
-    def step_hidden(
-        self,
-        prev_z: jax.Array,
-        prev_action: jax.Array,
-        prev_hidden: jax.Array,
-    ) -> jax.Array:
+    def step_hidden(self, prev_z: LatentVec, prev_action: ActionVec, prev_hidden: HiddenVec) -> HiddenVec:
         return self.dynamics.step_hidden(prev_z, prev_action, prev_hidden)
 
     def predict_next_state_and_hidden(
-        self,
-        key: jtp.Key[jtp.Array, ""],
-        prev_z: jax.Array,
-        prev_action: jax.Array,
-        prev_hidden: jax.Array,
-        bound_margin: float = 0.1,
-    ) -> tuple[jax.Array, jax.Array]:
-        return self.dynamics.predict_next_state_and_hidden(
-            key, prev_z, prev_action, prev_hidden, bound_margin=bound_margin
-        )
+        self, key: PRNGKey, prev_z: LatentVec, prev_action: ActionVec, prev_hidden: HiddenVec,
+    ) -> tuple[LatentVec, HiddenVec]:
+        return self.dynamics.predict_next_state_and_hidden(key, prev_z, prev_action, prev_hidden)
 
-    def prior_log_prob(
-        self,
-        prev_z: jax.Array,
-        next_z: jax.Array,
-        hidden: jax.Array,
-    ) -> jax.Array:
+    def prior_log_prob(self, prev_z: LatentVec, next_z: LatentVec, hidden: HiddenVec) -> jtp.Float[jtp.Array, ""]:
         return self.dynamics.log_prob(prev_z, next_z, hidden)
 
     def posterior_sample_and_log_prob(
-        self,
-        key: jtp.Key[jtp.Array, ""],
-        obs_embed: jax.Array,
-        hidden: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        stats = self.posterior_net(jnp.concatenate([hidden, obs_embed], axis=-1))
-        mean, raw_std = jnp.split(stats, 2, axis=-1)
-        std = jax.nn.softplus(raw_std) + 1e-3
-        eps = jax.random.normal(key, mean.shape, dtype=mean.dtype)
-        z = mean + std * eps
-        log_prob = -0.5 * jnp.sum(((z - mean) / std) ** 2 + 2.0 * jnp.log(std) + jnp.log(2.0 * jnp.pi))
-        return z, log_prob
+        self, key: PRNGKey, image: Image, hidden: HiddenVec,
+    ) -> tuple[LatentVec, jtp.Float[jtp.Array, ""]]:
+        """image is already preprocessed (see preprocess_image)."""
+        mean, std = self.encoder(image, hidden)
+        z = gaussian_sample(key, mean, std)
+        return z, gaussian_log_prob(z, mean, std)
 
-    def decode_obs(self, z: jax.Array, hidden: jax.Array) -> jax.Array:
-        return self.decoder(jnp.concatenate([z, hidden], axis=-1))
+    def decode_obs(self, z: LatentVec, hidden: HiddenVec) -> Image:
+        return self.decoder(jnp.concatenate([z, hidden]))
 
-    def predict_reward(self, z: jax.Array, hidden: jax.Array) -> jax.Array:
-        return jnp.squeeze(self.reward_net(jnp.concatenate([z, hidden], axis=-1)), axis=-1)
+    def predict_reward(self, z: LatentVec, hidden: HiddenVec) -> jtp.Float[jtp.Array, ""]:
+        return jnp.squeeze(self.reward_net(jnp.concatenate([z, hidden])), axis=-1)

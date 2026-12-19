@@ -64,7 +64,7 @@ def single_latent_wm_trajectory_loss(
     # Checkpointed encoder pass over all frames in parallel
     embeds = eqx.filter_vmap(eqx.filter_checkpoint(world_model.encoder))(obs)
 
-    init_hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=embeds.dtype)
+    init_hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=embeds.dtype)
     init_z = jnp.zeros((world_model.latent_dim,), dtype=embeds.dtype)
 
     def scan_step(
@@ -167,7 +167,7 @@ def single_act_trajectory_loss(
     # Encode all frames in parallel without building gradients into the frozen world model
     embeds = jax.lax.stop_gradient(eqx.filter_vmap(world_model.encoder)(obs))
 
-    init_hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=embeds.dtype)
+    init_hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=embeds.dtype)
     init_z = jnp.zeros((world_model.latent_dim,), dtype=embeds.dtype)
 
     def scan_fn(
@@ -260,7 +260,7 @@ def imagination_trajectory(
 
     # 1. Encode burn-in frames and infer posterior latent trajectory (frozen world model)
     embeds = jax.lax.stop_gradient(eqx.filter_vmap(world_model.encoder)(initial_obs[: NUM_BURN_IN_STEPS + 1]))
-    init_hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=embeds.dtype)
+    init_hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=embeds.dtype)
     init_z = jnp.zeros((world_model.latent_dim,), dtype=embeds.dtype)
 
     def burn_in_fn(
@@ -422,9 +422,8 @@ def batched_actor_critic_imagination_loss(
     rewards = jax.vmap(jax.vmap(world_model.predict_reward))(pred_zs[:, 1:, :], pred_hiddens[:, 1:, :])  # [B, H]
 
     # 3. Evaluate live Critic for V_0..V_{H-1} and EMA Target Critic for V_0..V_H
-    norm_zs = jax.vmap(jax.vmap(world_model.normalize_state))(pred_zs)
-    live_values = jax.vmap(jax.vmap(critic))(norm_zs[:, :-1, :], pred_hiddens[:, :-1, :])  # [B, H]
-    target_values = jax.vmap(jax.vmap(target_critic))(norm_zs, pred_hiddens)  # [B, H + 1]
+    live_values = jax.vmap(jax.vmap(critic))(pred_zs[:, :-1, :], pred_hiddens[:, :-1, :])  # [B, H]
+    target_values = jax.vmap(jax.vmap(target_critic))(pred_zs, pred_hiddens)  # [B, H + 1]
 
     discounts = jnp.full_like(rewards, gamma)
 
