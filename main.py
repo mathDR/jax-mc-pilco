@@ -13,10 +13,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from dm_control import suite
+from flashbax.buffers.trajectory_buffer import TrajectoryBuffer, TrajectoryBufferState
 from flashbax.vault import Vault
+from jax_mc_pilco.policy_learning.warmup import warmup_encoder
 from numpy.typing import NDArray
 
+from jax_mc_pilco.model_learning.codecs import preprocess_image
 from jax_mc_pilco.model_learning.flow_model import LatentFlowWorldModel
+from jax_mc_pilco.model_learning.types import ActionVec, HiddenVec, ImageU8, ObsBatch, PRNGKey, SampleObsFn
 from jax_mc_pilco.policy_learning.action_flows import ActionFlow, Critic
 from jax_mc_pilco.simulators.collect_data import collect_data, load_buffer_from_vault
 from jax_mc_pilco.training.learning import (
@@ -30,20 +34,20 @@ from jax_mc_pilco.training.learning import (
 def _policy_step(
     world_model: LatentFlowWorldModel,
     action_flow: ActionFlow,
-    obs_uint8_chw: jax.Array,
-    prev_hidden: jax.Array,
-    key: jax.Array,
+    obs_uint8_chw: ImageU8,
+    prev_hidden: HiddenVec,
+    key: PRNGKey,
     num_action_candidates: int = 16,
     num_prior_samples: int = 8,
     exploration_beta: float = 0.0,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[ActionVec, HiddenVec]:
     """Select action using either Best-of-N MAP (beta=0) or Reward + Prior Flow Entropy (beta>0)."""
     post_key, act_key, dyn_key = jax.random.split(key, 3)
     obs_norm = obs_uint8_chw.astype(jnp.float32) / 255.0 - 0.5
 
     # 1. Infer current posterior latent state z_t
-    embed_t = world_model.encoder(obs_norm)
-    z_t, _ = world_model.posterior_sample_and_log_prob(post_key, embed_t, prev_hidden)
+    obs_norm = preprocess_image(obs_uint8_chw)
+    z_t, _ = world_model.posterior_sample_and_log_prob(post_key, obs_norm, prev_hidden)
 
     # 2. Sample N on-manifold candidate actions from ActionFlow
     act_keys = jax.random.split(act_key, num_action_candidates)
@@ -57,10 +61,10 @@ def _policy_step(
         best_action = cand_actions[jnp.argmax(act_log_probs)]
     else:
         # Curiosity exploration: score candidates by E[r_next] - beta * E[log p_prior(z_next | z_t, a, h_t)]
-        def score_candidate(action: jax.Array, cand_key: jax.Array) -> jax.Array:
+        def score_candidate(action: ActionVec, cand_key: PRNGKey) -> jax.Array:
             sample_keys = jax.random.split(cand_key, num_prior_samples)
 
-            def eval_prior_sample(s_key: jax.Array) -> tuple[jax.Array, jax.Array]:
+            def eval_prior_sample(s_key: PRNGKey) -> tuple[jax.Array, jax.Array]:
                 next_z, next_hidden = world_model.predict_next_state_and_hidden(
                     s_key, z_t, action, prev_hidden
                 )
@@ -88,13 +92,13 @@ def make_recurrent_policy_fn(
     exploration_beta: float = 0.05,
 ) -> Callable[[jax.Array, NDArray[Any]], NDArray[Any]]:
     """Build a stateful `(key, obs) -> action` callback with prior-flow curiosity for `collect_data`."""
-    hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+    hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=jnp.float32)
     step_in_traj = 0
 
-    def policy_fn(key: jax.Array, obs: NDArray[Any]) -> NDArray[Any]:
+    def policy_fn(key: PRNGKey, obs: NDArray[Any]) -> NDArray[Any]:
         nonlocal hidden, step_in_traj
         if step_in_traj % traj_length == 0:
-            hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+            hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=jnp.float32)
 
         action_jax, hidden = _policy_step(
             world_model=world_model,
@@ -114,7 +118,7 @@ def evaluate_and_record(
     env: Any,
     world_model: LatentFlowWorldModel,
     action_flow: ActionFlow,
-    key: jax.Array,
+    key: PRNGKey,
     num_episodes: int = 5,
     max_steps: int = 500,
     action_repeat: int = 2,
@@ -136,7 +140,7 @@ def evaluate_and_record(
 
     for ep in range(num_episodes):
         ts = env.reset()
-        hidden = jnp.zeros((world_model.memory.hidden_size,), dtype=jnp.float32)
+        hidden = jnp.zeros((world_model.dynamics.memory.hidden_size,), dtype=jnp.float32)
         ep_return = 0.0
         frames: list[NDArray[np.uint8]] = []
 
@@ -176,6 +180,16 @@ def evaluate_and_record(
     mean_return = float(np.mean(returns))
     print(f"[{tag}] Eval Return over {num_episodes} eps: {mean_return:.2f} +/- {float(np.std(returns)):.2f}")
     return mean_return
+
+def make_sample_obs_fn(buffer: TrajectoryBuffer, buffer_state: TrajectoryBufferState) -> SampleObsFn:
+    """Wrap a flashbax trajectory buffer as `key -> uint8 (B, T, C, H, W)`."""
+
+    def sample_obs_fn(key: PRNGKey) -> ObsBatch:
+        batch = buffer.sample(buffer_state, key)
+        obs: ObsBatch = batch.experience["obs"]
+        return obs
+
+    return sample_obs_fn
 
 
 def main() -> None:
@@ -244,21 +258,27 @@ def main() -> None:
         vault.write(buffer_state)
 
     online_trajectories_per_iter = int(buffer_state.experience["obs"].shape[0])
-
+    sample_obs_fn = make_sample_obs_fn(buffer, buffer_state)
     # 2. Initialize model templates
-    key, wm_key, act_key, critic_key = jax.random.split(key, 4)
+    key, warmup_key, wm_key, act_key, critic_key = jax.random.split(key, 5)
     action_dim = env.action_spec().shape[0]
     latent_dim = 32
     hidden_dim = 128
 
+    # throwaway model, only to get an encoder/decoder with the right structure
+    tmp = LatentFlowWorldModel(key=wm_key, action_dim=action_dim, img_size=img_size,
+                            latent_dim=latent_dim, hidden_dim=hidden_dim)
+    (enc, dec), delta_scale = warmup_encoder(warmup_key, tmp, sample_obs_fn)
+
     world_model_template = LatentFlowWorldModel(
-        key=wm_key,
-        action_dim=action_dim,
-        in_channels=3,
-        img_size=img_size,
-        latent_dim=latent_dim,
-        hidden_dim=hidden_dim,
+        key=wm_key, action_dim=action_dim, img_size=img_size,
+        latent_dim=latent_dim, hidden_dim=hidden_dim,
+        init_delta_scale=delta_scale,
     )
+    world_model_template = eqx.tree_at(
+        lambda m: (m.encoder, m.decoder), world_model_template, (enc, dec)
+    )
+
     action_flow_template = ActionFlow(
         key=act_key,
         state_dim=latent_dim,

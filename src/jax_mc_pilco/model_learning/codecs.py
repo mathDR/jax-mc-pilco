@@ -6,13 +6,10 @@ import jax.numpy as jnp
 import jaxtyping as jtp
 from beartype import beartype
 
-PRNGKey = jtp.Key[jtp.Array, ""]
-Image = jtp.Float[jtp.Array, "C H W"]
-LatentVec = jtp.Float[jtp.Array, " latent_dim"]
-HiddenVec = jtp.Float[jtp.Array, " hidden_dim"]
+from jax_mc_pilco.model_learning.types import HiddenVec, Image, ImageU8, LatentVec, PRNGKey
 
 
-def preprocess_image(img_uint8: jtp.UInt8[jtp.Array, "C H W"]) -> Image:
+def preprocess_image(img_uint8: ImageU8) -> Image:
     """uint8 [0, 255] -> float [-0.5, 0.5], as in DreamerV3."""
     return img_uint8.astype(jnp.float32) / 255.0 - 0.5
 

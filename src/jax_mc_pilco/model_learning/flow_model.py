@@ -12,12 +12,7 @@ from flowjax.flows import masked_autoregressive_flow
 from paramax import NonTrainable, non_trainable, unwrap
 
 from jax_mc_pilco.model_learning.codecs import Decoder, Encoder, Image, gaussian_log_prob, gaussian_sample
-
-StateVec = jtp.Float[jtp.Array, " state_dim"]
-LatentVec = jtp.Float[jtp.Array, " latent_dim"]
-ActionVec = jtp.Float[jtp.Array, " action_dim"]
-HiddenVec = jtp.Float[jtp.Array, " hidden_dim"]
-PRNGKey = jtp.Key[jtp.Array, ""]
+from jax_mc_pilco.model_learning.types import ActionVec, HiddenVec, LatentVec, PRNGKey, StateVec
 
 EPSILON = 1e-5
 
